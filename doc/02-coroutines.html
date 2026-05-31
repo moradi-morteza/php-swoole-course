@@ -1,0 +1,584 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>02 — Coroutines Deep Dive | PHP Swoole</title>
+    <link rel="stylesheet" href="assets/style.css">
+    <link rel="stylesheet" id="hl-theme" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+</head>
+<body>
+
+<nav class="top-nav">
+    <a href="index.html" class="nav-brand">⚡ PHP Swoole</a>
+    <ul class="nav-links">
+        <li><a href="index.html">Overview</a></li>
+        <li><a href="01-architecture.html">01 Architecture</a></li>
+        <li><a href="02-coroutines.html" class="active">02 Coroutines</a></li>
+        <li><a href="03-channels.html">03 Channels</a></li>
+        <li><a href="04-async-io.html">04 Async I/O</a></li>
+        <li><a href="05-http-server.html">05 HTTP Server</a></li>
+        <li><a href="06-websocket-server.html">06 WebSocket</a></li>
+        <li><a href="07-redis.html">07 Redis</a></li>
+        <li><a href="08-memory-management.html">08 Memory</a></li>
+        <li><a href="09-connection-pooling.html">09 Conn Pool</a></li>
+        <li><a href="10-task-workers.html">10 Task Workers</a></li>
+    </ul>
+    <button class="theme-toggle" id="theme-toggle">☀ Light</button>
+</nav>
+
+<main class="main">
+
+    <div class="page-header">
+        <div class="module-badge">Module 02</div>
+        <h1>Coroutines Deep Dive</h1>
+        <p>Coroutines are the mechanism that lets one Swoole worker handle thousands of concurrent operations.
+           Understanding how the scheduler works — and what can break it — is essential before writing any real code.</p>
+    </div>
+
+    <div class="goal-box">
+        <div class="goal-title">What you'll understand after this module</div>
+        <p>How Swoole's coroutine scheduler works internally, how to create and manage coroutines,
+           what suspension points are and when they trigger, coroutine-local context, WaitGroup for parallel work,
+           and why non-coroutine-safe code silently serializes your concurrency.</p>
+    </div>
+
+    <!-- 1 -->
+    <h2>1. What a Coroutine Actually Is</h2>
+
+    <p>A coroutine is a <strong>user-space cooperative thread</strong>. It has its own call stack and execution state,
+       but multiple coroutines share one OS thread and one CPU core. Context switching between them is done
+       entirely in userspace — no kernel involvement, no expensive syscalls.</p>
+
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr><th>Feature</th><th>OS Thread</th><th>Swoole Coroutine</th><th>PHP Generator yield</th></tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td>Stack size</td>
+                    <td>2–8 MB (OS-managed)</td>
+                    <td>2 MB (configurable, grows dynamically)</td>
+                    <td>Shares caller stack</td>
+                </tr>
+                <tr>
+                    <td>Switching cost</td>
+                    <td>~1-5 µs (kernel mode)</td>
+                    <td>~0.1 µs (user mode)</td>
+                    <td>~0.01 µs</td>
+                </tr>
+                <tr>
+                    <td>Max per process</td>
+                    <td>~1,000 (RAM limit)</td>
+                    <td>100,000+ (configurable)</td>
+                    <td>Unlimited (no stack)</td>
+                </tr>
+                <tr>
+                    <td>Preemptive?</td>
+                    <td>Yes (OS preempts)</td>
+                    <td>No (yields voluntarily at I/O points)</td>
+                    <td>No</td>
+                </tr>
+                <tr>
+                    <td>Shared memory</td>
+                    <td>Yes (mutex needed)</td>
+                    <td>Yes (single-threaded, no mutex needed)</td>
+                    <td>Yes</td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+
+    <div class="callout info">
+        <div class="callout-title">Why Single-Threaded Matters</div>
+        <p>Because all coroutines in a worker run on one OS thread, <strong>there is no true parallelism within a single worker</strong>.
+           Only one coroutine runs at a time. The benefit is concurrency without race conditions — you don't need mutexes
+           because two coroutines can't run simultaneously. The risk is that a CPU-bound loop in one coroutine starves all others.</p>
+    </div>
+
+    <!-- 2 -->
+    <h2>2. The Scheduler: How Swoole Decides What Runs</h2>
+
+    <div class="diagram">Swoole Coroutine Scheduler:
+
+    ┌─────────────────────────────────────────────────────────────┐
+    │  Ready Queue: [co#1, co#3, co#5]   (can run right now)     │
+    │  Suspended: [co#2 waiting Redis], [co#4 waiting sleep]     │
+    └─────────────────────────────────────────────────────────────┘
+
+    Scheduling loop (runs within the event loop tick):
+
+    1. Pick first coroutine from Ready Queue → give it CPU
+    2. Coroutine runs until it hits a suspension point:
+         - Co::sleep()
+         - Network I/O (Redis, MySQL, HTTP, socket read/write)
+         - Channel::push/pop (when channel is full/empty)
+         - Co::yield() (manual suspension)
+    3. Coroutine is moved to Suspended list
+    4. When I/O completes (epoll wakes) → move coroutine back to Ready Queue
+    5. Next coroutine in Ready Queue runs
+
+    Result: I/O wait time is reused by other coroutines.
+    1000 coroutines each waiting 100ms = 1ms total CPU time in the worst case.</div>
+
+    <div class="callout warning">
+        <div class="callout-title">CPU-Bound Code Blocks Everyone</div>
+        <p>If a coroutine runs a tight CPU loop (e.g., bcrypt hashing, image resizing, a <code>while(true)</code>
+           with no I/O), it never yields. All other coroutines in that worker are starved until it finishes.
+           This is when you need Task Workers (Module 10) — they run in separate processes with their own CPU.</p>
+    </div>
+
+    <!-- 3 -->
+    <h2>3. Creating Coroutines</h2>
+
+    <div class="code-wrap">
+        <div class="code-label">creating and managing coroutines</div>
+        <pre><code class="language-php">&lt;?php
+
+// go() is a global shorthand for Swoole\Coroutine::create()
+// Both return the coroutine ID (cid) — an integer
+$cid = go(function () {
+    echo "Coroutine started. CID=" . Co::getCid() . "\n";
+    Co::sleep(1.0);   // suspend: yields to scheduler, resumes after 1 second
+    echo "Coroutine resumed\n";
+});
+
+echo "Main context. go() returned cid={$cid}\n";
+// This prints BEFORE "Coroutine resumed" because the main context
+// continues while the coroutine is suspended at Co::sleep
+
+// ────────────────────────────────────────────────────────────────────
+// CONCURRENT execution: these two Co::sleep(1) calls run in parallel
+// Total wall time: ~1 second (not 2)
+// ────────────────────────────────────────────────────────────────────
+$start = microtime(true);
+
+go(function () {
+    Co::sleep(1.0);
+    echo "Coroutine A done\n";
+});
+
+go(function () {
+    Co::sleep(1.0);
+    echo "Coroutine B done\n";
+});
+
+// Both coroutines are now suspended, scheduler runs them "concurrently"
+// In a Swoole server context this happens inside the event loop tick
+echo "Wall time: " . round(microtime(true) - $start, 2) . "s\n"; // ~0s (they're just scheduled)
+
+// NOTE: In a standalone script (not inside a server), use Co\run() as the root scope:
+Co\run(function () {
+    go(function () { Co::sleep(1.0); echo "A\n"; });
+    go(function () { Co::sleep(1.0); echo "B\n"; });
+    // Co\run() blocks until all nested coroutines complete
+    // Wall time: ~1 second (both sleep concurrently)
+});</code></pre>
+    </div>
+
+    <!-- 4 -->
+    <h2>4. Suspension Points</h2>
+
+    <p>A coroutine only yields when it hits a <strong>suspension point</strong>. Understanding exactly what causes a yield
+       is the key to reasoning about coroutine interleaving.</p>
+
+    <div class="code-wrap">
+        <div class="code-label">all suspension point types</div>
+        <pre><code class="language-php">&lt;?php
+
+Co\run(function () {
+
+    // 1. Explicit sleep — always yields
+    Co::sleep(0.1);
+
+    // 2. Manual yield/resume
+    $cid = Co::getCid();
+    go(function () use ($cid) {
+        Co::sleep(0.5);
+        Co::resume($cid);  // wake up the outer coroutine
+    });
+    Co::yield();  // suspend here, resume() will wake us
+    echo "Resumed by external coroutine\n";
+
+    // 3. Network I/O — yields automatically when waiting for data
+    // (requires SWOOLE_HOOK_ALL or Swoole's own clients)
+    $client = new Swoole\Coroutine\Http\Client('httpbin.org', 443, true);
+    $client->get('/get');        // yields while waiting for TCP response
+    echo $client->getStatusCode() . "\n";
+
+    // 4. Channel push/pop — yields when channel is full/empty
+    $chan = new Swoole\Coroutine\Channel(1);
+    go(function () use ($chan) {
+        Co::sleep(0.1);
+        $chan->push('hello');   // will yield if channel is full
+    });
+    $msg = $chan->pop(1.0);    // yields here until something arrives
+    echo "Got: $msg\n";
+
+    // 5. File I/O — yields when SWOOLE_HOOK_BLOCKING_FUNCTION is active
+    // file_get_contents, fread, etc. become coroutine-safe with hooks
+    Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL);
+    go(function () {
+        $content = file_get_contents('/tmp/test.txt'); // yields while reading
+    });
+
+});</code></pre>
+    </div>
+
+    <!-- 5 -->
+    <h2>5. Coroutine Context (Per-Coroutine Storage)</h2>
+
+    <p>Each coroutine has its own context — a key-value store isolated from other coroutines.
+       This is the Swoole equivalent of thread-local storage and the correct way to carry
+       request-scoped data (auth token, request ID, current user) through function calls
+       without passing it as parameters.</p>
+
+    <div class="code-wrap">
+        <div class="code-label">coroutine context — safe request-scoped storage</div>
+        <pre><code class="language-php">&lt;?php
+
+// BAD: static property — shared across ALL coroutines in the worker
+class Request {
+    public static string $userId = '';  // WRONG: bleeds between concurrent requests
+}
+
+// GOOD: coroutine context — each coroutine has its own isolated storage
+Co\run(function () {
+
+    go(function () {
+        // Set data for this coroutine (this request's context)
+        $ctx = Co::getContext();
+        $ctx['user_id'] = 'user-A';
+        $ctx['request_id'] = uniqid();
+
+        Co::sleep(0.1); // yield — let another coroutine run
+
+        // After resume, context is still THIS coroutine's context
+        echo "user_id = " . Co::getContext()['user_id'] . "\n"; // user-A
+    });
+
+    go(function () {
+        $ctx = Co::getContext();
+        $ctx['user_id'] = 'user-B';
+
+        Co::sleep(0.05);
+
+        echo "user_id = " . Co::getContext()['user_id'] . "\n"; // user-B, not user-A
+    });
+
+});
+
+// ─── Practical: RequestContext helper ───────────────────────────────
+class RequestContext
+{
+    public static function set(string $key, mixed $value): void
+    {
+        Co::getContext()[$key] = $value;
+    }
+
+    public static function get(string $key, mixed $default = null): mixed
+    {
+        return Co::getContext()[$key] ?? $default;
+    }
+
+    // Call at end of request handler to prevent context leaks
+    public static function clear(): void
+    {
+        $ctx = Co::getContext();
+        foreach (array_keys((array)$ctx) as $key) {
+            unset($ctx[$key]);
+        }
+    }
+}</code></pre>
+    </div>
+
+    <!-- 6 -->
+    <h2>6. WaitGroup — Parallel Work with Synchronisation</h2>
+
+    <p>When you need to run multiple async operations and wait for all of them to complete,
+       use <code>Swoole\Coroutine\WaitGroup</code>. This is the coroutine equivalent of <code>Promise.all()</code>.</p>
+
+    <div class="code-wrap">
+        <div class="code-label">parallel HTTP calls with WaitGroup</div>
+        <pre><code class="language-php">&lt;?php
+
+Co\run(function () {
+
+    $wg = new Swoole\Coroutine\WaitGroup();
+    $results = [];
+
+    $urls = [
+        'users'    => 'https://jsonplaceholder.typicode.com/users/1',
+        'posts'    => 'https://jsonplaceholder.typicode.com/posts?userId=1',
+        'comments' => 'https://jsonplaceholder.typicode.com/comments?postId=1',
+    ];
+
+    foreach ($urls as $key => $url) {
+        $wg->add();
+
+        go(function () use ($wg, &$results, $key, $url) {
+            try {
+                $parsed = parse_url($url);
+                $client = new Swoole\Coroutine\Http\Client(
+                    $parsed['host'],
+                    443,
+                    true  // SSL
+                );
+                $client->get($parsed['path'] . '?' . ($parsed['query'] ?? ''));
+                $results[$key] = json_decode($client->body, true);
+            } finally {
+                $wg->done();  // always release, even on exception
+            }
+        });
+    }
+
+    $wg->wait();  // suspend here until all go() closures call done()
+
+    // All three API calls ran concurrently — total time ≈ slowest single call
+    echo "Got " . count($results) . " results\n";
+    echo "Users: " . ($results['users']['name'] ?? 'error') . "\n";
+
+});</code></pre>
+    </div>
+
+    <!-- 7 -->
+    <h2>7. Common Pitfalls</h2>
+
+    <h3>Non-Coroutine-Safe Libraries</h3>
+
+    <p>Any library that uses persistent state in static/global variables is not coroutine-safe.
+       Two concurrent requests can interleave inside the same worker and corrupt each other's state.</p>
+
+    <div class="code-wrap">
+        <div class="code-label">problem: global state in a legacy library</div>
+        <pre><code class="language-php">&lt;?php
+
+// Imagine a legacy HTTP client that stores its state statically:
+class LegacyHttpClient {
+    private static array $lastResponse = [];
+
+    public static function get(string $url): array {
+        // ... makes blocking HTTP call ...
+        self::$lastResponse = ['status' => 200, 'body' => '...'];
+        return self::$lastResponse;
+    }
+}
+
+// In a Swoole worker, two concurrent coroutines:
+go(function () {
+    $resp = LegacyHttpClient::get('https://api.example.com/users/1');
+    Co::sleep(0.1);  // yields here
+    // LegacyHttpClient::$lastResponse may have been OVERWRITTEN by the other coroutine!
+    echo $resp['body']; // might show the wrong user's data
+});
+
+go(function () {
+    $resp = LegacyHttpClient::get('https://api.example.com/users/2');
+    // This overwrites LegacyHttpClient::$lastResponse for the whole process
+});
+
+// FIX: Use coroutine-safe clients (Swoole\Coroutine\Http\Client or Guzzle with hooks)
+// Or instantiate a new client object per coroutine instead of using static state.</code></pre>
+    </div>
+
+    <h3>Blocking Calls Inside Coroutines</h3>
+
+    <div class="code-wrap">
+        <div class="code-label">blocking calls block the ENTIRE worker event loop</div>
+        <pre><code class="language-php">&lt;?php
+
+// WITHOUT hooks — sleep() blocks the OS thread, freezing ALL coroutines in this worker
+go(function () {
+    sleep(5);  // blocks the event loop for 5 seconds! No other coroutine can run.
+});
+
+// WITH SWOOLE_HOOK_ALL — sleep() becomes a coroutine yield point
+Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL);
+
+go(function () {
+    sleep(5);  // now yields to the scheduler; other coroutines can run
+});
+
+// Best practice: use Co::sleep() explicitly so intent is clear
+go(function () {
+    Co::sleep(5.0);  // explicit, always safe
+});
+
+// What SWOOLE_HOOK_ALL covers:
+// ✓ sleep/usleep          ✓ stream_socket_*     ✓ curl (from Swoole 4.4+)
+// ✓ file_get_contents     ✓ pdo (MySQL)          ✓ redis (phpredis)
+// ✓ fopen/fread/fwrite    ✓ dns resolution       ✓ proc_open
+// ✗ pcntl_* functions    ✗ ext-mysqli (old)     ✗ FFI blocking calls</code></pre>
+    </div>
+
+    <h3>Coroutine Stack Overflow</h3>
+
+    <div class="code-wrap">
+        <div class="code-label">deep recursion in coroutines</div>
+        <pre><code class="language-php">&lt;?php
+
+// Default coroutine stack: 2MB. Deep recursion exhausts it.
+// Increase stack size if needed:
+Swoole\Coroutine::set(['stack_size' => 4 * 1024 * 1024]); // 4MB
+
+// Or restructure recursive code to use iteration (always better in Swoole)
+
+// Check current coroutine stats:
+$stats = Swoole\Coroutine::stats();
+echo "Active coroutines: " . $stats['coroutine_num'] . "\n";
+echo "Total created: "     . $stats['coroutine_create_count'] . "\n";</code></pre>
+    </div>
+
+    <!-- Q&A -->
+    <h2>Q &amp; A</h2>
+    <div class="qa-section">
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> Can two coroutines in the same worker modify the same array simultaneously, causing a race condition?</summary>
+            <div class="qa-answer">
+                <p>No — this is one of Swoole's key advantages. Since all coroutines in a worker run on a single OS thread,
+                only one coroutine is executing at any given moment. A "context switch" only happens at explicit suspension
+                points (I/O, <code>Co::sleep()</code>, channel operations). Between two suspension points, code runs
+                atomically from the perspective of other coroutines. <strong>However</strong>, if you read, yield, and then
+                write, the data may have changed between your read and write — that's a coroutine-level race condition.
+                Use channels to communicate state safely rather than shared mutable variables.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> What's the difference between Co::yield() / Co::resume() and channels?</summary>
+            <div class="qa-answer">
+                <p><code>Co::yield() / Co::resume($cid)</code> are low-level primitives — one coroutine suspends itself and
+                another must explicitly know its CID to wake it up. This creates tight coupling and is fragile.
+                <strong>Channels</strong> are a higher-level abstraction that decouple producer from consumer — neither side
+                needs to know the other's CID. In practice, you almost always want channels. Reserve
+                <code>yield/resume</code> for situations where channels are too heavy or you need direct coroutine control.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> If I create 10,000 coroutines each doing Co::sleep(1), do they all sleep simultaneously?</summary>
+            <div class="qa-answer">
+                <p>Yes — that's the point. Each <code>Co::sleep()</code> registers a timer in the event loop and suspends the coroutine.
+                The event loop continues running other coroutines. After 1 second, all 10,000 timers fire (in rapid succession)
+                and all 10,000 coroutines move back to the Ready queue and run. The total wall time is just over 1 second,
+                not 10,000 seconds. This is what makes Swoole efficient for I/O-bound work like WebSocket broadcasting.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> Is Co::getContext() safe to use for user data like auth tokens between awaits?</summary>
+            <div class="qa-answer">
+                <p>Yes — it's the correct pattern. Each coroutine has an isolated context map. Data you write to
+                <code>Co::getContext()</code> in coroutine #5 is only readable within coroutine #5 and its child coroutines
+                (child coroutines inherit parent context by default in Swoole 5). This is equivalent to thread-local storage.
+                The risk is forgetting to clean up context at end of request — store large objects there and they'll persist
+                for the coroutine's lifetime. Always clear at the end of a request handler.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> What happens if I create a coroutine inside a coroutine? Nested coroutines?</summary>
+            <div class="qa-answer">
+                <p>Perfectly valid. Nested coroutines are just regular coroutines — the parent-child relationship only matters
+                for context inheritance. <code>go()</code> inside a coroutine creates a child coroutine that is scheduled
+                independently. The parent can <code>yield()</code> or use a <code>WaitGroup</code> to wait for the children.
+                If the parent coroutine exits before its children, the children continue running — there's no automatic
+                cancellation. For structured concurrency (cancel children when parent exits), implement it manually via
+                a channel or a cancellation flag.</p>
+            </div>
+        </details>
+
+    </div>
+
+    <!-- PRACTICE -->
+    <h2>Practice</h2>
+    <div class="practice-section">
+        <div class="practice-title">Exercises</div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 1: Concurrent vs Sequential</h4>
+                <span class="badge badge-easy">Easy</span>
+            </div>
+            <p>Using <code>Co\run()</code>, create 5 coroutines each doing <code>Co::sleep(1.0)</code>.
+               Measure total wall time with <code>microtime(true)</code>.
+               It should be ~1 second, not 5. Then remove the <code>go()</code> and run them sequentially — confirm 5 seconds.
+               This is the fundamental proof of concurrent I/O in a single thread.</p>
+            <details class="hint">
+                <summary>Show hint</summary>
+                <div class="hint-body">Wrap all 5 go() calls inside one Co\run(). The run() blocks until all coroutines finish. WaitGroup is not needed here since Co\run() waits for all nested coroutines automatically.</div>
+            </details>
+        </div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 2: Coroutine Context Isolation</h4>
+                <span class="badge badge-medium">Medium</span>
+            </div>
+            <p>Spawn 3 coroutines simultaneously. Each should: (1) write its own random user ID to Co::getContext(),
+               (2) Co::sleep(random 0.1–0.5s), (3) read back from Co::getContext() and verify it's unchanged.
+               Print a pass/fail message. This proves context is isolated across yield points.</p>
+            <details class="hint">
+                <summary>Show hint</summary>
+                <div class="hint-body">Use <code>$userId = 'user-' . rand(1,999)</code> as the ID. After the sleep, assert <code>Co::getContext()['user_id'] === $userId</code>. If contexts were shared, a different coroutine's write would corrupt this.</div>
+            </details>
+        </div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 3: Parallel HTTP Fetch with WaitGroup</h4>
+                <span class="badge badge-medium">Medium</span>
+            </div>
+            <p>Fetch 5 URLs in parallel using WaitGroup and <code>Swoole\Coroutine\Http\Client</code>.
+               Measure total wall time. Compare it against fetching them sequentially.
+               Then add a 6th "slow" URL by doing <code>Co::sleep(2.0)</code> instead of a real request
+               and observe how it affects total time.</p>
+            <details class="hint">
+                <summary>Show hint</summary>
+                <div class="hint-body">Use <code>jsonplaceholder.typicode.com</code> endpoints. Connect to port 443 with SSL=true. Parse the URL with parse_url(). Parallel: total ≈ slowest request. Sequential: total = sum of all.</div>
+            </details>
+        </div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 4: Detect a Blocking Call</h4>
+                <span class="badge badge-hard">Hard</span>
+            </div>
+            <p>Create a server where one endpoint does <code>sleep(3)</code> (blocking) and another does
+               <code>Co::sleep(3)</code> (non-blocking). Start the server without <code>SWOOLE_HOOK_ALL</code>.
+               Hit the slow endpoint in one tab, immediately hit the fast endpoint in another.
+               The fast one should be blocked. Then add <code>SWOOLE_HOOK_ALL</code> and repeat — fast endpoint
+               should respond immediately. This is the most important real-world lesson in this module.</p>
+            <details class="hint">
+                <summary>Show hint</summary>
+                <div class="hint-body">Without hooks, sleep() blocks the entire worker OS thread — all other coroutines in that worker freeze. With SWOOLE_HOOK_ALL, sleep() is intercepted and converted to a coroutine yield. Other coroutines continue running.</div>
+            </details>
+        </div>
+
+    </div>
+
+    <div class="complete-bar">
+        <p>Done reading and running the exercises? Mark this module complete.</p>
+        <button class="btn-complete" id="btn-complete" data-module="02">Mark Complete</button>
+    </div>
+
+    <div class="page-nav">
+        <a href="01-architecture.html">
+            <span class="nav-direction">Previous</span>
+            01 — Architecture
+        </a>
+        <a href="03-channels.html" class="next">
+            <span class="nav-direction">Next</span>
+            03 — Channels
+        </a>
+    </div>
+
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="assets/app.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

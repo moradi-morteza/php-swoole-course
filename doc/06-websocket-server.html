@@ -1,0 +1,584 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>06 — WebSocket Server | PHP Swoole</title>
+    <link rel="stylesheet" href="assets/style.css">
+    <link rel="stylesheet" id="hl-theme" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+</head>
+<body>
+
+<nav class="top-nav">
+    <a href="index.html" class="nav-brand">⚡ PHP Swoole</a>
+    <ul class="nav-links">
+        <li><a href="index.html">Overview</a></li>
+        <li><a href="01-architecture.html">01 Architecture</a></li>
+        <li><a href="02-coroutines.html">02 Coroutines</a></li>
+        <li><a href="03-channels.html">03 Channels</a></li>
+        <li><a href="04-async-io.html">04 Async I/O</a></li>
+        <li><a href="05-http-server.html">05 HTTP Server</a></li>
+        <li><a href="06-websocket-server.html" class="active">06 WebSocket</a></li>
+        <li><a href="07-redis.html">07 Redis</a></li>
+        <li><a href="08-memory-management.html">08 Memory</a></li>
+        <li><a href="09-connection-pooling.html">09 Conn Pool</a></li>
+        <li><a href="10-task-workers.html">10 Task Workers</a></li>
+    </ul>
+    <button class="theme-toggle" id="theme-toggle">☀ Light</button>
+</nav>
+
+<main class="main">
+
+    <div class="page-header">
+        <div class="module-badge">Module 06</div>
+        <h1>WebSocket Server</h1>
+        <p>WebSocket is the transport layer of Pusher. This module covers everything you need:
+           connection lifecycle, fd management, broadcasting, heartbeat, and designing the channel-subscription
+           model that Pusher uses.</p>
+    </div>
+
+    <div class="goal-box">
+        <div class="goal-title">What you'll understand after this module</div>
+        <p>The WebSocket handshake and event lifecycle in Swoole, how fd works as the connection identifier,
+           broadcasting to individual/group/all connections, ping/pong heartbeats to detect dead clients,
+           and a channel-subscription data structure that's the foundation of your Pusher service.</p>
+    </div>
+
+    <!-- 1 -->
+    <h2>1. WebSocket Extends HTTP Server</h2>
+
+    <div class="diagram">Swoole WebSocket class hierarchy:
+
+    Swoole\Server
+       └── Swoole\Http\Server     (adds HTTP: onRequest)
+              └── Swoole\WebSocket\Server  (adds WS: onOpen, onMessage, onClose)
+
+    A WebSocket server can ALSO handle HTTP requests.
+    This means your Pusher service can expose:
+      - WS  wss://example.com/app/{key}   → WebSocket connections
+      - HTTP POST /apps/{id}/events        → REST API for publishing messages
+    Both on the same port, same server instance.</div>
+
+    <div class="code-wrap">
+        <div class="code-label">minimal WebSocket server</div>
+        <pre><code class="language-php">&lt;?php
+
+$server = new Swoole\WebSocket\Server('0.0.0.0', 9501);
+
+$server->set([
+    'worker_num'               => swoole_cpu_num() * 2,
+    'max_connection'           => 100000,
+    'hook_flags'               => SWOOLE_HOOK_ALL,
+    'open_websocket_protocol'  => true,
+    'websocket_compression'    => true,  // per-message deflate
+    'open_tcp_nodelay'         => true,  // disable Nagle — critical for low latency
+]);
+
+$server->on('Open', function (Swoole\WebSocket\Server $server, Swoole\Http\Request $req) {
+    // Upgrade complete — WebSocket handshake successful
+    // $req contains the HTTP upgrade request (headers, cookies, query string)
+    echo "Client connected: fd={$req->fd}\n";
+});
+
+$server->on('Message', function (Swoole\WebSocket\Server $server, Swoole\WebSocket\Frame $frame) {
+    echo "Received from fd={$frame->fd}: {$frame->data}\n";
+
+    // Echo back
+    $server->push($frame->fd, json_encode([
+        'type' => 'echo',
+        'data' => $frame->data,
+        'time' => microtime(true),
+    ]));
+});
+
+$server->on('Close', function (Swoole\WebSocket\Server $server, int $fd) {
+    echo "Client disconnected: fd={$fd}\n";
+    // Clean up any subscriptions/state for this fd
+});
+
+$server->start();</code></pre>
+    </div>
+
+    <!-- 2 -->
+    <h2>2. Understanding fd — The Connection Identifier</h2>
+
+    <p>The <code>fd</code> (file descriptor) is an integer that uniquely identifies a WebSocket connection
+       <strong>within a single worker process</strong> and for the lifetime of that connection. This is your
+       primary key for everything: looking up which channels a client is subscribed to,
+       sending targeted messages, and detecting disconnections.</p>
+
+    <div class="callout warning">
+        <div class="callout-title">fd Reuse and Worker Boundaries</div>
+        <p>After a connection closes, its <code>fd</code> may be reused for a new connection.
+           Always check <code>$server->isEstablished($fd)</code> before pushing to prevent pushing to a recycled fd.
+           Also: <code>fd</code> values are not globally unique — two connections on different workers can have the same
+           <code>fd</code> value. If you store fds in Redis for cross-worker broadcasting, scope them by worker ID.</p>
+    </div>
+
+    <div class="code-wrap">
+        <div class="code-label">working with fd safely</div>
+        <pre><code class="language-php">&lt;?php
+
+function safePush(Swoole\WebSocket\Server $server, int $fd, string $data): bool
+{
+    if (!$server->isEstablished($fd)) {
+        return false; // connection already closed
+    }
+
+    $result = $server->push($fd, $data);
+
+    if ($result === false) {
+        // Push failed — connection may have closed between isEstablished check and push
+        // This is a normal race condition, not an error worth logging as critical
+        return false;
+    }
+
+    return true;
+}
+
+// Get connection info
+$info = $server->getClientInfo($fd);
+// Returns: ['websocket_status' => 3, 'remote_ip' => '1.2.3.4', 'remote_port' => 12345,
+//           'last_time' => timestamp, 'connect_time' => timestamp]
+
+// Iterate ALL connections on this worker
+// WARNING: This can be expensive with 10k+ connections
+foreach ($server->connections as $fd) {
+    if ($server->isEstablished($fd)) {
+        // This fd has an active WebSocket connection on this worker
+    }
+}</code></pre>
+    </div>
+
+    <!-- 3 -->
+    <h2>3. Broadcasting Patterns</h2>
+
+    <h3>3a. Broadcast to All (Same Worker)</h3>
+
+    <div class="code-wrap">
+        <div class="code-label">broadcast within a single worker</div>
+        <pre><code class="language-php">&lt;?php
+
+function broadcastToAll(Swoole\WebSocket\Server $server, string $message): int
+{
+    $sent = 0;
+    foreach ($server->connections as $fd) {
+        if ($server->isEstablished($fd)) {
+            $server->push($fd, $message);
+            $sent++;
+        }
+    }
+    return $sent;
+}
+
+// In onMessage:
+$server->on('Message', function ($server, $frame) {
+    $payload = json_decode($frame->data, true);
+
+    if ($payload['type'] === 'broadcast') {
+        $message = json_encode([
+            'type' => 'message',
+            'from' => $frame->fd,
+            'data' => $payload['data'],
+        ]);
+        broadcastToAll($server, $message);
+    }
+});</code></pre>
+    </div>
+
+    <h3>3b. Channel-Based Subscriptions (Foundation of Pusher)</h3>
+
+    <div class="code-wrap">
+        <div class="code-label">channel subscription manager — the core Pusher data structure</div>
+        <pre><code class="language-php">&lt;?php
+
+/**
+ * ChannelManager lives in worker memory.
+ * Maps channel names → set of fd values.
+ * Maps fd values → set of channel names (reverse index).
+ *
+ * This is per-worker. For cross-worker broadcast, use Redis (Module 07).
+ */
+class ChannelManager
+{
+    // channel_name → [fd => true, fd => true, ...]
+    private static array $channels = [];
+    // fd → [channel_name => true, ...]
+    private static array $fdChannels = [];
+
+    public static function subscribe(int $fd, string $channel): void
+    {
+        self::$channels[$channel][$fd] = true;
+        self::$fdChannels[$fd][$channel] = true;
+    }
+
+    public static function unsubscribe(int $fd, string $channel): void
+    {
+        unset(self::$channels[$channel][$fd]);
+        unset(self::$fdChannels[$fd][$channel]);
+
+        // Clean up empty channels to prevent memory growth
+        if (empty(self::$channels[$channel])) {
+            unset(self::$channels[$channel]);
+        }
+    }
+
+    public static function unsubscribeAll(int $fd): void
+    {
+        $channels = array_keys(self::$fdChannels[$fd] ?? []);
+        foreach ($channels as $channel) {
+            unset(self::$channels[$channel][$fd]);
+            if (empty(self::$channels[$channel])) {
+                unset(self::$channels[$channel]);
+            }
+        }
+        unset(self::$fdChannels[$fd]);
+    }
+
+    public static function getSubscribers(string $channel): array
+    {
+        return array_keys(self::$channels[$channel] ?? []);
+    }
+
+    public static function getChannels(int $fd): array
+    {
+        return array_keys(self::$fdChannels[$fd] ?? []);
+    }
+
+    public static function stats(): array
+    {
+        return [
+            'channels'     => count(self::$channels),
+            'connections'  => count(self::$fdChannels),
+            'subscriptions' => array_sum(array_map('count', self::$channels)),
+        ];
+    }
+}
+
+// ─── Wire into server events ──────────────────────────────────────────
+
+$server->on('Open', function ($server, $req) {
+    echo "fd={$req->fd} connected\n";
+    // Send connection established event (Pusher protocol)
+    $server->push($req->fd, json_encode([
+        'event' => 'pusher:connection_established',
+        'data'  => json_encode(['socket_id' => (string)$req->fd]),
+    ]));
+});
+
+$server->on('Message', function ($server, $frame) {
+    $payload = json_decode($frame->data, true);
+
+    switch ($payload['event'] ?? '') {
+
+        case 'pusher:subscribe':
+            $channel = $payload['data']['channel'] ?? '';
+            if ($channel) {
+                ChannelManager::subscribe($frame->fd, $channel);
+                $server->push($frame->fd, json_encode([
+                    'event'   => 'pusher_internal:subscription_succeeded',
+                    'channel' => $channel,
+                    'data'    => '{}',
+                ]));
+            }
+            break;
+
+        case 'pusher:unsubscribe':
+            $channel = $payload['data']['channel'] ?? '';
+            if ($channel) {
+                ChannelManager::unsubscribe($frame->fd, $channel);
+            }
+            break;
+
+        case 'pusher:ping':
+            $server->push($frame->fd, json_encode(['event' => 'pusher:pong']));
+            break;
+
+        default:
+            // Client-triggered event (only on private/presence channels)
+            // Module 13 covers authentication for private channels
+            $channel = $payload['channel'] ?? '';
+            if ($channel) {
+                broadcastToChannel($server, $channel, $frame->fd, $frame->data);
+            }
+    }
+});
+
+$server->on('Close', function ($server, $fd) {
+    ChannelManager::unsubscribeAll($fd);
+    echo "fd={$fd} disconnected. Stats: " . json_encode(ChannelManager::stats()) . "\n";
+});
+
+function broadcastToChannel($server, string $channel, int $exceptFd, string $message): void
+{
+    foreach (ChannelManager::getSubscribers($channel) as $fd) {
+        if ($fd !== $exceptFd && $server->isEstablished($fd)) {
+            $server->push($fd, $message);
+        }
+    }
+}</code></pre>
+    </div>
+
+    <!-- 4 -->
+    <h2>4. Heartbeat: Detecting Dead Connections</h2>
+
+    <p>TCP connections can "silently die" — the client disappears (phone sleep mode, NAT timeout, network outage)
+       without sending a FIN packet. Without heartbeats, these connections accumulate in your <code>$server->connections</code>
+       list and waste memory indefinitely.</p>
+
+    <div class="code-wrap">
+        <div class="code-label">ping/pong heartbeat implementation</div>
+        <pre><code class="language-php">&lt;?php
+
+// Track last pong time per fd
+// (stored in worker memory — not per-connection coroutine context)
+$lastPong = [];
+
+$server->on('Open', function ($server, $req) use (&$lastPong) {
+    $lastPong[$req->fd] = time();
+});
+
+$server->on('Message', function ($server, $frame) use (&$lastPong) {
+
+    // Update last pong on any message (or specifically on pong frames)
+    $lastPong[$frame->fd] = time();
+
+    if ($frame->opcode === Swoole\WebSocket\Server::WEBSOCKET_OPCODE_PING) {
+        // Respond to WebSocket ping frames (opcode 9) with pong (opcode 10)
+        $server->push($frame->fd, '', Swoole\WebSocket\Server::WEBSOCKET_OPCODE_PONG);
+        return;
+    }
+
+    // Handle pong responses to our ping:
+    if ($frame->opcode === Swoole\WebSocket\Server::WEBSOCKET_OPCODE_PONG) {
+        $lastPong[$frame->fd] = time();
+        return;
+    }
+
+    // ... handle normal messages
+});
+
+$server->on('Close', function ($server, $fd) use (&$lastPong) {
+    unset($lastPong[$fd]);
+    ChannelManager::unsubscribeAll($fd);
+});
+
+// Heartbeat timer: runs every 30 seconds in each worker
+$server->on('WorkerStart', function ($server, $workerId) use (&$lastPong) {
+    if ($workerId >= $server->setting['worker_num']) return; // skip task workers
+
+    Swoole\Timer::tick(30000, function () use ($server, &$lastPong) {
+        $now     = time();
+        $timeout = 90; // close connections silent for > 90s
+
+        foreach ($server->connections as $fd) {
+            if (!$server->isEstablished($fd)) continue;
+
+            // Send ping
+            $server->push($fd, '', Swoole\WebSocket\Server::WEBSOCKET_OPCODE_PING);
+
+            // Check if client is still responding
+            if (isset($lastPong[$fd]) && ($now - $lastPong[$fd]) > $timeout) {
+                echo "Heartbeat timeout for fd={$fd}, disconnecting\n";
+                $server->disconnect($fd); // sends close frame + closes TCP
+                unset($lastPong[$fd]);
+            }
+        }
+    });
+});</code></pre>
+    </div>
+
+    <!-- 5 -->
+    <h2>5. HTTP + WebSocket on the Same Port</h2>
+
+    <p>For Pusher, you need both: WebSocket connections AND an HTTP API to trigger events from your backend.
+       Swoole handles this natively.</p>
+
+    <div class="code-wrap">
+        <div class="code-label">REST trigger API on the same server</div>
+        <pre><code class="language-php">&lt;?php
+
+$server = new Swoole\WebSocket\Server('0.0.0.0', 9501);
+
+// HTTP endpoint: POST /events (for your backend to trigger events)
+// This is what your Laravel/Symfony app calls to broadcast a message
+$server->on('Request', function (Swoole\Http\Request $req, Swoole\Http\Response $res) use ($server) {
+
+    $res->header('Content-Type', 'application/json');
+    $path   = parse_url($req->server['request_uri'], PHP_URL_PATH);
+    $method = $req->server['request_method'];
+
+    if ($method === 'POST' && $path === '/events') {
+        $body = json_decode($req->getContent(), true);
+
+        // Validate API key (simplified)
+        $key = $req->header['x-api-key'] ?? '';
+        if ($key !== 'your-secret-key') {
+            $res->status(401);
+            $res->end(json_encode(['error' => 'Unauthorized']));
+            return;
+        }
+
+        $channel = $body['channel'] ?? '';
+        $event   = $body['event'] ?? '';
+        $data    = $body['data'] ?? [];
+
+        if (!$channel || !$event) {
+            $res->status(422);
+            $res->end(json_encode(['error' => 'channel and event required']));
+            return;
+        }
+
+        // Broadcast to all subscribers of this channel on THIS worker
+        $message = json_encode(['event' => $event, 'channel' => $channel, 'data' => $data]);
+        $subscribers = ChannelManager::getSubscribers($channel);
+        $sent = 0;
+
+        foreach ($subscribers as $fd) {
+            if ($server->isEstablished($fd)) {
+                $server->push($fd, $message);
+                $sent++;
+            }
+        }
+
+        // TODO Module 07: also publish to Redis so other workers forward to their clients
+
+        $res->end(json_encode(['sent' => $sent]));
+        return;
+    }
+
+    if ($method === 'GET' && $path === '/stats') {
+        $res->end(json_encode(ChannelManager::stats()));
+        return;
+    }
+
+    $res->status(404);
+    $res->end(json_encode(['error' => 'Not Found']));
+});
+
+$server->start();</code></pre>
+    </div>
+
+    <!-- Q&A -->
+    <h2>Q &amp; A</h2>
+    <div class="qa-section">
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> When a client sends a message to a channel, should all subscribers receive it including the sender?</summary>
+            <div class="qa-answer">
+                <p>Depends on the channel type. In Pusher's model: <strong>public channels</strong> broadcast to all subscribers
+                including the sender. <strong>Client events</strong> on private/presence channels exclude the sender by convention
+                (Pusher's <code>client-*</code> events). Your <code>broadcastToChannel()</code> function takes an <code>$exceptFd</code>
+                parameter — pass the sender's fd to exclude them, or pass -1 (or null) to include everyone.
+                Make this configurable per event type.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> My ChannelManager uses static arrays. When does this become a memory problem?</summary>
+            <div class="qa-answer">
+                <p>When subscribers disconnect without triggering <code>onClose</code>. This happens with "silent" disconnects
+                (network failure, phone sleep). Without heartbeats, dead fds accumulate in <code>$channels[channel]</code>.
+                The <code>isEstablished()</code> call catches this when broadcasting, but the fd still sits in the array.
+                Fix: run a periodic cleanup timer that iterates subscriptions and removes fds where
+                <code>!$server->isEstablished($fd)</code>. Or use the heartbeat disconnect approach from Section 4 —
+                it triggers <code>onClose</code> which calls <code>unsubscribeAll()</code>.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> How does broadcasting work across multiple workers? My ChannelManager only sees one worker's connections.</summary>
+            <div class="qa-answer">
+                <p>This is the core architectural gap that Module 07 solves. When worker #1 receives an HTTP POST to
+                <code>/events</code>, it can only push to connections on worker #1. Connections on workers #2, #3, #4
+                won't receive the message. The solution: worker #1 publishes the event to a Redis channel.
+                Each worker has a background coroutine subscribed to that Redis channel, and when it receives the event,
+                it broadcasts to its local connections. This is the standard Redis pub/sub fan-out pattern.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> What are WebSocket opcodes and when do I need to care about them?</summary>
+            <div class="qa-answer">
+                <p>Standard opcodes: <code>1</code>=text frame, <code>2</code>=binary frame, <code>8</code>=close,
+                <code>9</code>=ping, <code>10</code>=pong. For a typical Pusher service, you only use text frames (JSON messages).
+                The heartbeat section uses ping (9) and pong (10) for connection health checking.
+                When calling <code>$server->push()</code>, the default opcode is <code>1</code> (text).
+                Binary frames are useful for sending raw binary data (e.g., protobuf, audio). Pass
+                <code>WEBSOCKET_OPCODE_BINARY</code> as the third argument.</p>
+            </div>
+        </details>
+
+    </div>
+
+    <!-- PRACTICE -->
+    <h2>Practice</h2>
+    <div class="practice-section">
+        <div class="practice-title">Exercises</div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 1: Basic Chat Room</h4>
+                <span class="badge badge-easy">Easy</span>
+            </div>
+            <p>Build a WebSocket server where every connected client receives every message from every other client.
+               Create a simple HTML test page that connects and displays messages.
+               Open 3 browser tabs, send from one, verify all three receive it (including sender).
+               Add a connection counter to the broadcast payload.</p>
+            <details class="hint">
+                <summary>Show hint</summary>
+                <div class="hint-body">For the HTML page: use <code>new WebSocket('ws://localhost:9501')</code>. Iterate $server->connections in onMessage to broadcast. Store connection count as a static variable.</div>
+            </details>
+        </div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 2: Channel Subscriptions</h4>
+                <span class="badge badge-medium">Medium</span>
+            </div>
+            <p>Implement the full ChannelManager from this module. Write a test where:
+               client A subscribes to "news", client B subscribes to "sports", client C subscribes to both.
+               Trigger events on each channel via HTTP POST and verify only the correct clients receive them.
+               Use <code>GET /stats</code> to verify subscription counts.</p>
+        </div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 3: Heartbeat Stress Test</h4>
+                <span class="badge badge-hard">Hard</span>
+            </div>
+            <p>Implement the heartbeat timer. Write a script that opens 20 WebSocket connections,
+               then abruptly kills 10 of them with <code>socket.terminate()</code> (not <code>close()</code>).
+               Watch the server log — after the heartbeat timeout, those 10 connections should be detected as dead
+               and cleaned up from ChannelManager. Verify with <code>GET /stats</code>.</p>
+            <details class="hint">
+                <summary>Show hint</summary>
+                <div class="hint-body">In the browser JS test, call socket.terminate() or disconnect the Chrome tab abruptly. In the server, reduce heartbeat_idle_time to 10s and the check interval to 5s for testing. Verify that onClose fires after the ping timeout.</div>
+            </details>
+        </div>
+
+    </div>
+
+    <div class="complete-bar">
+        <p>Done reading and running the exercises? Mark this module complete.</p>
+        <button class="btn-complete" id="btn-complete" data-module="06">Mark Complete</button>
+    </div>
+
+    <div class="page-nav">
+        <a href="05-http-server.html">
+            <span class="nav-direction">Previous</span>
+            05 — HTTP Server
+        </a>
+        <a href="07-redis.html" class="next">
+            <span class="nav-direction">Next</span>
+            07 — Redis
+        </a>
+    </div>
+
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="assets/app.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

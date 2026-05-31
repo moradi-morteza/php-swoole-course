@@ -1,0 +1,547 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>05 — HTTP Server | PHP Swoole</title>
+    <link rel="stylesheet" href="assets/style.css">
+    <link rel="stylesheet" id="hl-theme" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+</head>
+<body>
+
+<nav class="top-nav">
+    <a href="index.html" class="nav-brand">⚡ PHP Swoole</a>
+    <ul class="nav-links">
+        <li><a href="index.html">Overview</a></li>
+        <li><a href="01-architecture.html">01 Architecture</a></li>
+        <li><a href="02-coroutines.html">02 Coroutines</a></li>
+        <li><a href="03-channels.html">03 Channels</a></li>
+        <li><a href="04-async-io.html">04 Async I/O</a></li>
+        <li><a href="05-http-server.html" class="active">05 HTTP Server</a></li>
+        <li><a href="06-websocket-server.html">06 WebSocket</a></li>
+        <li><a href="07-redis.html">07 Redis</a></li>
+        <li><a href="08-memory-management.html">08 Memory</a></li>
+        <li><a href="09-connection-pooling.html">09 Conn Pool</a></li>
+        <li><a href="10-task-workers.html">10 Task Workers</a></li>
+    </ul>
+    <button class="theme-toggle" id="theme-toggle">☀ Light</button>
+</nav>
+
+<main class="main">
+
+    <div class="page-header">
+        <div class="module-badge">Module 05</div>
+        <h1>HTTP Server</h1>
+        <p>The Swoole HTTP server is the foundation you'll extend into a WebSocket server for Pusher.
+           Understanding its lifecycle, request/response model, and the differences from FPM saves you hours of debugging.</p>
+    </div>
+
+    <div class="goal-box">
+        <div class="goal-title">What you'll understand after this module</div>
+        <p>The full lifecycle of a Swoole HTTP server, how Request and Response objects differ from FPM's superglobals,
+           middleware-like patterns without a framework, keep-alive connection behavior,
+           and building a REST API with per-request coroutines for DB calls.</p>
+    </div>
+
+    <!-- 1 -->
+    <h2>1. Server Lifecycle Events</h2>
+
+    <div class="diagram">Server lifecycle events in order:
+
+    php server.php
+         │
+         ▼  (Master + Manager + Workers spawn)
+    onStart         → Master process started. PID file. Signal handlers.
+         │
+    onManagerStart  → Manager process started.
+         │
+    onWorkerStart   → Each worker starts. Bootstrap here (DB connections, config).
+         │
+         ▼  (Server is now accepting connections)
+    ─────────────────────────────────────────────────
+    onRequest       → Fires for each HTTP request (in a coroutine, automatically)
+    ─────────────────────────────────────────────────
+         │
+    onWorkerStop    → Worker is shutting down (SIGTERM or max_request reached)
+    onWorkerError   → Worker crashed
+    onManagerStop   → Manager stopping
+    onShutdown      → Master process exiting</div>
+
+    <div class="callout warning">
+        <div class="callout-title">Bootstrap in onWorkerStart, Not onStart</div>
+        <p><code>onStart</code> fires in the Master process — it does NOT run PHP application code.
+           Your database connections, config loading, and cache warming must happen in <code>onWorkerStart</code>.
+           If you try to use a DB connection initialised in <code>onStart</code>, it won't be available to workers.</p>
+    </div>
+
+    <!-- 2 -->
+    <h2>2. The Request Object</h2>
+
+    <div class="code-wrap">
+        <div class="code-label">Swoole\Http\Request — full reference</div>
+        <pre><code class="language-php">&lt;?php
+
+$server->on('Request', function (Swoole\Http\Request $req, Swoole\Http\Response $res) {
+
+    // ─── Method & URL ────────────────────────────────────────────────
+    $method = $req->server['request_method'];   // GET, POST, etc.
+    $uri    = $req->server['request_uri'];       // /api/users?page=2
+    $path   = parse_url($uri, PHP_URL_PATH);     // /api/users
+
+    // ─── Headers (all lowercase in Swoole) ───────────────────────────
+    $contentType = $req->header['content-type'] ?? '';
+    $authToken   = $req->header['authorization'] ?? '';
+    $userAgent   = $req->header['user-agent'] ?? '';
+    $allHeaders  = $req->header;  // array
+
+    // ─── Query string ─────────────────────────────────────────────────
+    $page = $req->get['page'] ?? 1;          // ?page=2 → 2
+    $all  = $req->get;                        // full query array
+
+    // ─── POST body ───────────────────────────────────────────────────
+    // application/x-www-form-urlencoded or multipart/form-data
+    $name = $req->post['name'] ?? '';
+    $all  = $req->post;
+
+    // ─── Raw body (JSON, XML, binary) ────────────────────────────────
+    $raw  = $req->getContent();              // recommended (Swoole 4.5+)
+    // $raw = $req->rawContent();            // older alias
+    $data = json_decode($raw, true);
+
+    // ─── Cookies ─────────────────────────────────────────────────────
+    $session = $req->cookie['session_id'] ?? '';
+    $all     = $req->cookie;
+
+    // ─── File uploads ────────────────────────────────────────────────
+    if (!empty($req->files)) {
+        foreach ($req->files as $field => $file) {
+            echo "Field: $field\n";
+            echo "Name: {$file['name']}\n";
+            echo "Tmp: {$file['tmp_name']}\n";
+            echo "Size: {$file['size']}\n";
+            echo "Error: {$file['error']}\n";
+        }
+    }
+
+    // ─── Server variables ─────────────────────────────────────────────
+    $remoteIp   = $req->server['remote_addr'];
+    $remotePort = $req->server['remote_port'];
+    $all        = $req->server;  // HTTP_HOST, SERVER_PORT, etc.
+
+    // ─── Connection FD (useful for WebSocket upgrade tracking) ────────
+    $fd = $req->fd;
+});</code></pre>
+    </div>
+
+    <!-- 3 -->
+    <h2>3. The Response Object</h2>
+
+    <div class="code-wrap">
+        <div class="code-label">Swoole\Http\Response — full reference</div>
+        <pre><code class="language-php">&lt;?php
+
+$server->on('Request', function ($req, Swoole\Http\Response $res) {
+
+    // ─── Status ───────────────────────────────────────────────────────
+    $res->status(201);
+    $res->status(404, 'Not Found');  // custom reason phrase
+
+    // ─── Headers ──────────────────────────────────────────────────────
+    $res->header('Content-Type', 'application/json');
+    $res->header('X-Request-Id', uniqid());
+    $res->header('Cache-Control', 'no-store');
+
+    // ─── Cookies ──────────────────────────────────────────────────────
+    $res->cookie('session', $token, time() + 3600, '/', '', true, true);
+    // name, value, expire, path, domain, secure, httponly
+
+    // ─── Send response ────────────────────────────────────────────────
+    // end() sends data and closes the response
+    $res->end(json_encode(['status' => 'ok']));
+
+    // ─── Chunked transfer (streaming) ────────────────────────────────
+    $res->header('Content-Type', 'text/event-stream');
+    $res->header('Cache-Control', 'no-cache');
+    $res->write("data: first chunk\n\n");  // does NOT close connection
+    Co::sleep(0.5);
+    $res->write("data: second chunk\n\n");
+    $res->end(); // close after all chunks
+
+    // ─── Send a file (zero-copy sendfile syscall) ─────────────────────
+    $res->sendfile('/var/www/files/large-video.mp4');
+
+    // IMPORTANT: You must call end() or sendfile() exactly once.
+    // Calling end() after end() throws an error.
+    // After end(), the $res object is invalid — don't store it.
+});</code></pre>
+    </div>
+
+    <div class="callout danger">
+        <div class="callout-title">Never Store $res Beyond the Request</div>
+        <p>The <code>$res</code> object is tied to a specific connection. Storing it in a static variable and calling
+           <code>end()</code> after the request handler returns will cause undefined behavior. If you need to respond
+           asynchronously (e.g., from a callback), keep <code>$res</code> in the coroutine closure scope.</p>
+    </div>
+
+    <!-- 4 -->
+    <h2>4. Routing and Middleware Without a Framework</h2>
+
+    <p>You don't need a framework — but you do need a pattern. Here's a lightweight router that
+       works naturally with Swoole's coroutine-per-request model.</p>
+
+    <div class="code-wrap">
+        <div class="code-label">simple router + middleware pipeline</div>
+        <pre><code class="language-php">&lt;?php
+
+// Middleware type: callable($req, $res, $next): void
+// $next is the next middleware or route handler
+
+class Router
+{
+    private array $routes     = [];
+    private array $middleware = [];
+
+    public function use(callable $middleware): void
+    {
+        $this->middleware[] = $middleware;
+    }
+
+    public function get(string $path, callable $handler): void
+    {
+        $this->routes['GET'][$path] = $handler;
+    }
+
+    public function post(string $path, callable $handler): void
+    {
+        $this->routes['POST'][$path] = $handler;
+    }
+
+    public function dispatch(Swoole\Http\Request $req, Swoole\Http\Response $res): void
+    {
+        $method = $req->server['request_method'];
+        $path   = parse_url($req->server['request_uri'], PHP_URL_PATH);
+        $handler = $this->routes[$method][$path] ?? null;
+
+        $chain = array_merge($this->middleware, $handler ? [$handler] : [
+            fn($req, $res) => $this->notFound($res),
+        ]);
+
+        $this->run($chain, 0, $req, $res);
+    }
+
+    private function run(array $chain, int $idx, $req, $res): void
+    {
+        if ($idx >= count($chain)) return;
+        ($chain[$idx])($req, $res, fn() => $this->run($chain, $idx + 1, $req, $res));
+    }
+
+    private function notFound($res): void
+    {
+        $res->status(404);
+        $res->end(json_encode(['error' => 'Not Found']));
+    }
+}
+
+// ─── Usage ──────────────────────────────────────────────────────────
+
+$router = new Router();
+
+// Global middleware: JSON response headers + timing
+$router->use(function ($req, $res, $next) {
+    $res->header('Content-Type', 'application/json');
+    $res->header('X-Request-Id', substr(bin2hex(random_bytes(8)), 0, 16));
+    $start = microtime(true);
+    $next();
+    // Note: logging after $next() only works for sync handlers
+    // For async handlers, wrap in a coroutine
+});
+
+// Auth middleware
+$router->use(function ($req, $res, $next) {
+    $token = $req->header['authorization'] ?? '';
+    if (str_starts_with($token, 'Bearer ')) {
+        // Validate token — this DB call is coroutine-safe with hooks
+        // Co::getContext()['user'] = validateToken(substr($token, 7));
+        $next();
+    } else {
+        $res->status(401);
+        $res->end(json_encode(['error' => 'Unauthorized']));
+    }
+});
+
+$router->get('/health', function ($req, $res) {
+    $res->end(json_encode(['status' => 'ok', 'time' => time()]));
+});
+
+$router->get('/users', function ($req, $res) {
+    // Simulate async DB query
+    Co::sleep(0.05);
+    $res->end(json_encode(['users' => [['id' => 1, 'name' => 'Alice']]]));
+});
+
+// Wire into Swoole server
+$server = new Swoole\Http\Server('0.0.0.0', 9501);
+
+$server->on('WorkerStart', function () {
+    Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL);
+});
+
+$server->on('Request', function ($req, $res) use ($router) {
+    // Each request runs in its own coroutine automatically
+    $router->dispatch($req, $res);
+});
+
+$server->start();</code></pre>
+    </div>
+
+    <!-- 5 -->
+    <h2>5. Keep-Alive and Connection Lifecycle</h2>
+
+    <p>Swoole's HTTP server supports HTTP/1.1 keep-alive by default. Understanding how this affects
+       the coroutine and memory lifecycle helps prevent subtle issues.</p>
+
+    <div class="code-wrap">
+        <div class="code-label">keep-alive behavior and configuration</div>
+        <pre><code class="language-php">&lt;?php
+
+$server->set([
+    // Keep-alive timeout in seconds
+    // After this time of inactivity, Swoole closes the connection
+    'keep_alive_timeout' => 60,        // default
+
+    // Max requests per persistent connection
+    // Prevents long-lived keep-alive connections from accumulating state
+    'http_parse_post'    => true,      // parse POST body (default true)
+    'http_compression'   => true,      // gzip/br response compression
+    'http_compression_level' => 1,     // 1=fast, 9=best compression
+
+    // Upload limits
+    'package_max_length' => 20 * 1024 * 1024,  // 20MB max request body
+]);
+
+// Check if connection is still alive before writing (useful for streaming)
+$server->on('Request', function ($req, $res) use ($server) {
+    $fd = $req->fd;
+
+    // For long-lived streaming responses:
+    $timer = Swoole\Timer::tick(1000, function () use ($server, $fd, $res) {
+        if (!$server->isEstablished($fd)) {
+            Swoole\Timer::clearAll();
+            return;
+        }
+        $res->write("data: " . json_encode(['time' => time()]) . "\n\n");
+    });
+
+    // Client disconnects after 5s
+    Co::sleep(5.0);
+    Swoole\Timer::clear($timer);
+    $res->end();
+});</code></pre>
+    </div>
+
+    <!-- 6 -->
+    <h2>6. A Real REST API Example</h2>
+
+    <div class="code-wrap">
+        <div class="code-label">REST API with coroutine DB calls + proper error handling</div>
+        <pre><code class="language-php">&lt;?php
+
+$server = new Swoole\Http\Server('0.0.0.0', 9501);
+
+$server->set([
+    'worker_num'   => swoole_cpu_num() * 2,
+    'hook_flags'   => SWOOLE_HOOK_ALL,
+    'max_request'  => 100000,
+]);
+
+// Worker-level DB pool (we'll build this properly in Module 09)
+$dbPool = null;
+
+$server->on('WorkerStart', function ($server, $workerId) use (&$dbPool) {
+    // Initialize DB pool once per worker (not per request!)
+    $dbPool = new PDO(
+        'mysql:host=127.0.0.1;dbname=myapp;charset=utf8mb4',
+        'user', 'password',
+        [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]
+    );
+});
+
+$server->on('Request', function (Swoole\Http\Request $req, Swoole\Http\Response $res) use (&$dbPool) {
+
+    // Helpers
+    $json = fn($data, int $status = 200) => (function () use ($res, $data, $status) {
+        $res->status($status);
+        $res->header('Content-Type', 'application/json');
+        $res->end(json_encode($data));
+    })();
+
+    $method = $req->server['request_method'];
+    $path   = rtrim(parse_url($req->server['request_uri'], PHP_URL_PATH), '/');
+
+    try {
+        // Route: GET /users
+        if ($method === 'GET' && $path === '/users') {
+            $stmt = $dbPool->query('SELECT id, name, email FROM users LIMIT 50');
+            $json(['users' => $stmt->fetchAll(PDO::FETCH_ASSOC)]);
+            return;
+        }
+
+        // Route: GET /users/{id}
+        if ($method === 'GET' && preg_match('#^/users/(\d+)$#', $path, $m)) {
+            $stmt = $dbPool->prepare('SELECT id, name, email FROM users WHERE id = ?');
+            $stmt->execute([$m[1]]);
+            $user = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$user) {
+                $json(['error' => 'User not found'], 404);
+                return;
+            }
+            $json(['user' => $user]);
+            return;
+        }
+
+        // Route: POST /users
+        if ($method === 'POST' && $path === '/users') {
+            $body = json_decode($req->getContent(), true);
+            if (empty($body['name']) || empty($body['email'])) {
+                $json(['error' => 'name and email required'], 422);
+                return;
+            }
+
+            $stmt = $dbPool->prepare('INSERT INTO users (name, email) VALUES (?, ?)');
+            $stmt->execute([$body['name'], $body['email']]);
+            $json(['id' => $dbPool->lastInsertId()], 201);
+            return;
+        }
+
+        $json(['error' => 'Not Found'], 404);
+
+    } catch (PDOException $e) {
+        $json(['error' => 'Database error'], 500);
+        // Log full error: error_log($e->getMessage());
+    }
+});
+
+$server->start();</code></pre>
+    </div>
+
+    <!-- Q&A -->
+    <h2>Q &amp; A</h2>
+    <div class="qa-section">
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> Swoole's onRequest runs in a coroutine — does that mean I get automatic concurrency for each request?</summary>
+            <div class="qa-answer">
+                <p>Yes — Swoole automatically wraps each <code>onRequest</code> call in a coroutine. When your handler does I/O
+                (DB query, Redis call, HTTP request to external API), it yields and other requests can be processed.
+                This is the "coroutine-per-request" model. You don't need to manually call <code>go()</code> in
+                <code>onRequest</code> — you're already inside a coroutine. You do use <code>go()</code> when you want to
+                run multiple async operations <em>in parallel within a single request</em>.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> What happens if I forget to call $res->end()?</summary>
+            <div class="qa-answer">
+                <p>The client will hang waiting for a response until the connection timeout.
+                Swoole will also potentially keep the response object alive, causing a memory leak for that connection.
+                Always call <code>end()</code>, even when returning an error. Use <code>try/finally</code> to guarantee it:
+                <code>try { ... } finally { if (!$alreadySent) $res->end('{"error":"server_error"}'); }</code>.
+                Alternatively, return a response object from your handler and call end() in the dispatch loop.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> How does $req->fd relate to WebSocket connections?</summary>
+            <div class="qa-answer">
+                <p><code>$req->fd</code> is the file descriptor of the TCP connection. In HTTP, it's useful for tracking
+                keep-alive connections. In WebSocket, every client has a unique <code>fd</code> that persists for the
+                lifetime of the WebSocket connection. You'll use <code>fd</code> extensively in Module 06 — it's how you
+                identify which client to push messages to, which channel they belong to, and whether they're still connected.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> Can I use frameworks like Hyperf, Laravel Octane, or Slim with Swoole's HTTP server?</summary>
+            <div class="qa-answer">
+                <p><strong>Hyperf</strong> is built on Swoole natively — it's fully coroutine-aware.
+                <strong>Laravel Octane</strong> wraps Swoole but adds its own lifecycle management for Laravel's container,
+                events, and request state — it handles most of the "memory persistence" traps for you.
+                <strong>Slim/other FPM frameworks</strong> can technically run under Swoole but require careful adaptation
+                because they assume stateless request handling. For a Pusher-like service, you don't need a framework —
+                Swoole's raw API is cleaner and faster.</p>
+            </div>
+        </details>
+
+    </div>
+
+    <!-- PRACTICE -->
+    <h2>Practice</h2>
+    <div class="practice-section">
+        <div class="practice-title">Exercises</div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 1: Request Inspector</h4>
+                <span class="badge badge-easy">Easy</span>
+            </div>
+            <p>Build an HTTP server with a single <code>GET /inspect</code> endpoint that returns all available
+               request information as JSON: method, path, headers, query string, remote IP, fd, server variables.
+               Test with <code>curl -H "X-Custom: hello" "localhost:9501/inspect?foo=bar"</code> and verify every field appears.</p>
+        </div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 2: Streaming SSE Endpoint</h4>
+                <span class="badge badge-medium">Medium</span>
+            </div>
+            <p>Build a Server-Sent Events endpoint: <code>GET /events</code>.
+               It should stream a JSON event every second for 10 seconds, then close.
+               Use <code>$res->write()</code> for each event and <code>$res->end()</code> after.
+               Test with <code>curl -N localhost:9501/events</code> and watch events arrive in real time.
+               This is the HTTP fallback for Pusher.</p>
+            <details class="hint">
+                <summary>Show hint</summary>
+                <div class="hint-body">Set headers: <code>Content-Type: text/event-stream</code>, <code>Cache-Control: no-cache</code>, <code>X-Accel-Buffering: no</code>. Each SSE message format: <code>data: {json}\n\n</code>. Use Co::sleep() between writes.</div>
+            </details>
+        </div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 3: API with Rate Limiting</h4>
+                <span class="badge badge-hard">Hard</span>
+            </div>
+            <p>Build a REST API with rate limiting using the channel-based semaphore from Module 03.
+               Limit to 10 requests/second per IP address. Store per-IP semaphores in a static array
+               (remember: this persists across requests in Swoole). When over limit, respond with 429.
+               Test by hammering an endpoint with <code>for i in $(seq 20); do curl -s localhost:9501/api & done</code>.</p>
+            <details class="hint">
+                <summary>Show hint</summary>
+                <div class="hint-body">Use a static array indexed by IP. Each IP gets a channel(10) as its rate bucket. Refill using Swoole\Timer::tick() started in WorkerStart. Use pop(0) with timeout=0 for immediate non-blocking check.</div>
+            </details>
+        </div>
+
+    </div>
+
+    <div class="complete-bar">
+        <p>Done reading and running the exercises? Mark this module complete.</p>
+        <button class="btn-complete" id="btn-complete" data-module="05">Mark Complete</button>
+    </div>
+
+    <div class="page-nav">
+        <a href="04-async-io.html">
+            <span class="nav-direction">Previous</span>
+            04 — Async I/O
+        </a>
+        <a href="06-websocket-server.html" class="next">
+            <span class="nav-direction">Next</span>
+            06 — WebSocket Server
+        </a>
+    </div>
+
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="assets/app.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

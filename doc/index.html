@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PHP Swoole — Learning Path</title>
+    <link rel="stylesheet" href="assets/style.css">
+    <link rel="stylesheet" id="hl-theme" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+</head>
+<body>
+
+<nav class="top-nav">
+    <a href="index.html" class="nav-brand">⚡ PHP Swoole</a>
+    <ul class="nav-links">
+        <li><a href="index.html" class="active">Overview</a></li>
+        <li><a href="01-architecture.html">01 Architecture</a></li>
+        <li><a href="02-coroutines.html">02 Coroutines</a></li>
+        <li><a href="03-channels.html">03 Channels</a></li>
+        <li><a href="04-async-io.html">04 Async I/O</a></li>
+        <li><a href="05-http-server.html">05 HTTP Server</a></li>
+        <li><a href="06-websocket-server.html">06 WebSocket</a></li>
+        <li><a href="07-redis.html">07 Redis</a></li>
+        <li><a href="08-memory-management.html">08 Memory</a></li>
+        <li><a href="09-connection-pooling.html">09 Conn Pool</a></li>
+        <li><a href="10-task-workers.html">10 Task Workers</a></li>
+    </ul>
+    <button class="theme-toggle" id="theme-toggle">☀ Light</button>
+</nav>
+
+<main class="main">
+
+    <div class="page-header">
+        <div class="module-badge">Learning Path</div>
+        <h1>PHP Swoole — Engineer's Guide</h1>
+        <p>
+            You are building a real-time service like <strong>Pusher</strong>: persistent WebSocket connections,
+            channel-based pub/sub, presence tracking, and high concurrency. Swoole is your engine.
+            This path takes you from the internals to production patterns — no FPM mindset allowed.
+        </p>
+    </div>
+
+    <div class="goal-box">
+        <div class="goal-title">End Goal</div>
+        <p>Build a Pusher-like service in PHP: WebSocket server with named channels, authentication,
+           pub/sub via Redis, presence channels, and connection management that handles thousands of concurrent clients
+           without memory leaks or dropped connections.</p>
+    </div>
+
+    <!-- PROGRESS -->
+    <div class="progress-wrap">
+        <div class="progress-label">
+            <span>Your Progress</span>
+            <strong id="progress-count">0 / 10 completed</strong>
+        </div>
+        <div class="progress-bar-bg">
+            <div class="progress-bar-fill" id="progress-fill" style="width:0%"></div>
+        </div>
+    </div>
+
+    <!-- CURRICULUM -->
+    <h2>Curriculum Checklist</h2>
+    <p>Each module is self-contained but designed to build on the previous. Read, run the examples, answer the Q&amp;A in your head, then do the practice exercise before moving on.</p>
+
+    <div class="checklist-grid">
+
+        <a href="01-architecture.html" class="checklist-item" data-module="01">
+            <div class="checklist-num">01</div>
+            <div class="checklist-content">
+                <strong>Architecture &amp; Process Model</strong>
+                <span>Event loop, master/worker/task processes, why Swoole beats FPM for real-time, memory persistence model</span>
+            </div>
+            <div class="checklist-tags">
+                <span class="tag">epoll</span>
+                <span class="tag">process model</span>
+                <span class="tag">memory</span>
+            </div>
+        </a>
+
+        <a href="02-coroutines.html" class="checklist-item" data-module="02">
+            <div class="checklist-num">02</div>
+            <div class="checklist-content">
+                <strong>Coroutines Deep Dive</strong>
+                <span>Scheduler internals, Co::create / go(), suspension points, coroutine context, pitfalls with non-coroutine-safe code</span>
+            </div>
+            <div class="checklist-tags">
+                <span class="tag">Co::create</span>
+                <span class="tag">scheduler</span>
+                <span class="tag">yield/resume</span>
+            </div>
+        </a>
+
+        <a href="03-channels.html" class="checklist-item" data-module="03">
+            <div class="checklist-num">03</div>
+            <div class="checklist-content">
+                <strong>Channels &amp; Coroutine Communication</strong>
+                <span>CSP model, buffered/unbuffered channels, producer/consumer, semaphore pattern, deadlock detection</span>
+            </div>
+            <div class="checklist-tags">
+                <span class="tag">Channel</span>
+                <span class="tag">CSP</span>
+                <span class="tag">producer/consumer</span>
+            </div>
+        </a>
+
+        <a href="04-async-io.html" class="checklist-item" data-module="04">
+            <div class="checklist-num">04</div>
+            <div class="checklist-content">
+                <strong>Async I/O &amp; Runtime Hooks</strong>
+                <span>enableCoroutine(), what gets hooked, writing truly non-blocking code, parallel HTTP requests, DNS, file I/O</span>
+            </div>
+            <div class="checklist-tags">
+                <span class="tag">Runtime::enableCoroutine</span>
+                <span class="tag">hooks</span>
+                <span class="tag">non-blocking</span>
+            </div>
+        </a>
+
+        <a href="05-http-server.html" class="checklist-item" data-module="05">
+            <div class="checklist-num">05</div>
+            <div class="checklist-content">
+                <strong>HTTP Server</strong>
+                <span>Server lifecycle, request/response objects, middleware patterns, keep-alive, comparison with FPM behavior</span>
+            </div>
+            <div class="checklist-tags">
+                <span class="tag">Http\Server</span>
+                <span class="tag">onRequest</span>
+                <span class="tag">middleware</span>
+            </div>
+        </a>
+
+        <a href="06-websocket-server.html" class="checklist-item" data-module="06">
+            <div class="checklist-num">06</div>
+            <div class="checklist-content">
+                <strong>WebSocket Server</strong>
+                <span>Protocol events, fd lifecycle, broadcasting, heartbeat/ping-pong, channel routing — core of Pusher</span>
+            </div>
+            <div class="checklist-tags">
+                <span class="tag">WebSocket\Server</span>
+                <span class="tag">fd</span>
+                <span class="tag">broadcasting</span>
+            </div>
+        </a>
+
+        <a href="07-redis.html" class="checklist-item" data-module="07">
+            <div class="checklist-num">07</div>
+            <div class="checklist-content">
+                <strong>Redis Integration</strong>
+                <span>Coroutine Redis client, Pub/Sub as multi-worker message bus, connection pool, pipeline, Lua scripts</span>
+            </div>
+            <div class="checklist-tags">
+                <span class="tag">Co\Redis</span>
+                <span class="tag">pub/sub</span>
+                <span class="tag">pipeline</span>
+            </div>
+        </a>
+
+        <a href="08-memory-management.html" class="checklist-item" data-module="08">
+            <div class="checklist-num">08</div>
+            <div class="checklist-content">
+                <strong>Memory Management &amp; Leaks</strong>
+                <span>PHP memory in long-running processes, common leak sources, circular refs, static properties, detection tools</span>
+            </div>
+            <div class="checklist-tags">
+                <span class="tag">memory leak</span>
+                <span class="tag">gc</span>
+                <span class="tag">static props</span>
+            </div>
+        </a>
+
+        <a href="09-connection-pooling.html" class="checklist-item" data-module="09">
+            <div class="checklist-num">09</div>
+            <div class="checklist-content">
+                <strong>Connection Pooling</strong>
+                <span>Channel-based pool pattern, generic pool class, MySQL pool, Redis pool, sizing, health checks</span>
+            </div>
+            <div class="checklist-tags">
+                <span class="tag">Channel pool</span>
+                <span class="tag">PDO</span>
+                <span class="tag">reconnect</span>
+            </div>
+        </a>
+
+        <a href="10-task-workers.html" class="checklist-item" data-module="10">
+            <div class="checklist-num">10</div>
+            <div class="checklist-content">
+                <strong>Task Workers &amp; Timers</strong>
+                <span>CPU-bound offloading, task() vs taskCo() vs coroutines, Timer::tick/after, background job patterns</span>
+            </div>
+            <div class="checklist-tags">
+                <span class="tag">TaskWorker</span>
+                <span class="tag">Timer</span>
+                <span class="tag">background jobs</span>
+            </div>
+        </a>
+
+    </div>
+
+    <!-- COMING NEXT -->
+    <h2>Coming Next (modules 11–18)</h2>
+    <p>Tell me when you're ready and we'll continue:</p>
+    <ul>
+        <li><strong>11 — Shared Memory &amp; Atomic Operations</strong> — <code>Swoole\Table</code>, cross-process data, lock-free counters</li>
+        <li><strong>12 — Multi-Process Coordination</strong> — <code>Swoole\Process</code>, pipes, signals, supervisor patterns</li>
+        <li><strong>13 — Authentication &amp; Security</strong> — JWT, rate limiting, token bucket, per-connection state</li>
+        <li><strong>14 — Building Pusher: Core Architecture</strong> — Channels, subscriptions, presence design</li>
+        <li><strong>15 — Building Pusher: Redis Pub/Sub Bridge</strong> — Multi-worker message routing</li>
+        <li><strong>16 — Building Pusher: Presence Channels</strong> — Online users, join/leave events, member sync</li>
+        <li><strong>17 — Production: Reload &amp; Graceful Shutdown</strong> — Zero-downtime reload, signal handling</li>
+        <li><strong>18 — Monitoring &amp; Observability</strong> — Metrics, health checks, connection stats</li>
+    </ul>
+
+    <!-- HOW TO USE -->
+    <h2>How to Use This Guide</h2>
+
+    <div class="callout info">
+        <div class="callout-title">Recommended Workflow</div>
+        <p>Read the concept explanation. Then read the code examples carefully — don't skim.
+           Answer the Q&amp;A section in your head before clicking to reveal.
+           <strong>Run the practice exercise</strong> before moving to the next module.
+           Click "Mark Complete" at the bottom of each module — progress saves in your browser.</p>
+    </div>
+
+    <h3>Prerequisites</h3>
+    <p>PHP 8.1+ with Swoole extension installed. To verify:</p>
+
+    <div class="code-wrap">
+        <div class="code-label">terminal</div>
+        <pre><code class="language-bash">php --ri swoole          # should show version 5.x
+# Install via pecl:
+pecl install swoole
+# or via Docker:
+docker run --rm -it phpswoole/swoole php --ri swoole</code></pre>
+    </div>
+
+    <div class="callout warning">
+        <div class="callout-title">Mindset Shift Required</div>
+        <p>You are <strong>not writing FPM PHP anymore</strong>. Your process lives for hours or days.
+           Variables at class scope persist across requests. You own the memory lifecycle.
+           Every stateless request-handling pattern you know needs to be re-examined through the lens of a long-running process.</p>
+    </div>
+
+    <div class="page-nav">
+        <span></span>
+        <a href="01-architecture.html" class="next">
+            <span class="nav-direction">Start Here</span>
+            01 — Architecture &amp; Process Model
+        </a>
+    </div>
+
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="assets/app.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

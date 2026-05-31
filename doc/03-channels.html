@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>03 — Channels | PHP Swoole</title>
+    <link rel="stylesheet" href="assets/style.css">
+    <link rel="stylesheet" id="hl-theme" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+</head>
+<body>
+
+<nav class="top-nav">
+    <a href="index.html" class="nav-brand">⚡ PHP Swoole</a>
+    <ul class="nav-links">
+        <li><a href="index.html">Overview</a></li>
+        <li><a href="01-architecture.html">01 Architecture</a></li>
+        <li><a href="02-coroutines.html">02 Coroutines</a></li>
+        <li><a href="03-channels.html" class="active">03 Channels</a></li>
+        <li><a href="04-async-io.html">04 Async I/O</a></li>
+        <li><a href="05-http-server.html">05 HTTP Server</a></li>
+        <li><a href="06-websocket-server.html">06 WebSocket</a></li>
+        <li><a href="07-redis.html">07 Redis</a></li>
+        <li><a href="08-memory-management.html">08 Memory</a></li>
+        <li><a href="09-connection-pooling.html">09 Conn Pool</a></li>
+        <li><a href="10-task-workers.html">10 Task Workers</a></li>
+    </ul>
+    <button class="theme-toggle" id="theme-toggle">☀ Light</button>
+</nav>
+
+<main class="main">
+
+    <div class="page-header">
+        <div class="module-badge">Module 03</div>
+        <h1>Channels &amp; Coroutine Communication</h1>
+        <p>Channels are the primary mechanism for coordinating concurrent coroutines without shared mutable state.
+           They're used for everything from job queues to connection pools to rate limiters.</p>
+    </div>
+
+    <div class="goal-box">
+        <div class="goal-title">What you'll understand after this module</div>
+        <p>How Swoole's Channel implements CSP (Communicating Sequential Processes), buffered vs capacity-limited channels,
+           producer/consumer patterns, implementing semaphores and rate limiters with channels, and how Module 09's
+           connection pool is built entirely on this primitive.</p>
+    </div>
+
+    <!-- 1 -->
+    <h2>1. Channel Basics: The API</h2>
+
+    <p>A <code>Swoole\Coroutine\Channel</code> is a typed queue. Coroutines can push data into it and pop data out.
+       When the channel is full, <code>push()</code> suspends the caller. When empty, <code>pop()</code> suspends the caller.
+       <strong>This is how you transfer ownership of data between coroutines safely.</strong></p>
+
+    <div class="code-wrap">
+        <div class="code-label">channel API overview</div>
+        <pre><code class="language-php">&lt;?php
+
+Co\run(function () {
+
+    // Create channel with capacity 3
+    // Capacity controls how many items can be buffered before push() blocks
+    $chan = new Swoole\Coroutine\Channel(3);
+
+    // PUSH — add item to channel
+    // Returns true on success, false on timeout or channel closed
+    $chan->push('item-1');          // non-blocking (has capacity)
+    $chan->push('item-2');          // non-blocking
+    $chan->push('item-3');          // non-blocking (channel now full)
+    $chan->push('item-4', 2.0);     // BLOCKS up to 2s — channel is full;
+                                    // suspends this coroutine
+
+    // POP — get item from channel
+    // Returns the item, or false on timeout or channel closed
+    $item = $chan->pop();           // blocks if empty
+    $item = $chan->pop(1.0);        // blocks up to 1 second
+
+    // Inspection (non-blocking)
+    $chan->isEmpty();               // true if no items
+    $chan->isFull();                // true if at capacity
+    $chan->length();                // current item count
+    $chan->capacity();              // max capacity
+
+    // Closing — makes all pending push/pop return false immediately
+    // Use when shutting down a pipeline
+    $chan->close();
+});</code></pre>
+    </div>
+
+    <div class="callout info">
+        <div class="callout-title">No Truly Unbuffered Channels</div>
+        <p>Unlike Go, Swoole channels always have a capacity ≥ 1. A channel with <code>capacity=1</code>
+           is the closest to "unbuffered" — the producer can push one item and continue, but will suspend on the second push
+           until the consumer pops the first. For synchronous rendezvous behavior, use a <code>capacity=0</code>... actually
+           Swoole requires capacity ≥ 1. Use <code>capacity=1</code> and treat the buffer as a handoff slot.</p>
+    </div>
+
+    <!-- 2 -->
+    <h2>2. Producer / Consumer Pattern</h2>
+
+    <p>This is the most common channel pattern: one or more producers push work, one or more consumers pop and process it.
+       The channel naturally provides backpressure — producers slow down when consumers can't keep up.</p>
+
+    <div class="code-wrap">
+        <div class="code-label">producer-consumer with backpressure</div>
+        <pre><code class="language-php">&lt;?php
+
+Co\run(function () {
+
+    $queue = new Swoole\Coroutine\Channel(10); // buffer up to 10 jobs
+    $done  = new Swoole\Coroutine\Channel(1);
+
+    // ─── Producer ───────────────────────────────────────────────────
+    go(function () use ($queue) {
+        for ($i = 1; $i <= 20; $i++) {
+            $job = ['id' => $i, 'payload' => "task-{$i}"];
+
+            // If queue is full, push() suspends until a consumer pops
+            $pushed = $queue->push($job, 5.0); // 5s timeout
+            if (!$pushed) {
+                echo "Queue full timeout for job {$i}\n";
+                break;
+            }
+
+            echo "Produced job #{$i}\n";
+            Co::sleep(0.05); // simulate job creation rate
+        }
+
+        // Signal consumers to stop by pushing poison pills
+        for ($i = 0; $i < 3; $i++) { // 3 poison pills for 3 consumers
+            $queue->push(null);
+        }
+    });
+
+    // ─── Consumers (3 workers) ──────────────────────────────────────
+    $wg = new Swoole\Coroutine\WaitGroup();
+
+    for ($c = 0; $c < 3; $c++) {
+        $wg->add();
+        go(function () use ($queue, $wg, $c) {
+            while (true) {
+                $job = $queue->pop(10.0); // wait up to 10s
+
+                if ($job === null) {      // poison pill — done
+                    $wg->done();
+                    return;
+                }
+
+                if ($job === false) {     // timeout
+                    echo "Consumer #{$c}: queue timeout\n";
+                    $wg->done();
+                    return;
+                }
+
+                // Simulate async processing
+                Co::sleep(0.1);
+                echo "Consumer #{$c} processed job #{$job['id']}\n";
+            }
+        });
+    }
+
+    $wg->wait(); // wait until all 3 consumers exit
+    echo "All done\n";
+});</code></pre>
+    </div>
+
+    <!-- 3 -->
+    <h2>3. Semaphore — Concurrency Limiter</h2>
+
+    <p>A channel makes an excellent semaphore. Pre-fill it with N tokens.
+       Each coroutine must acquire a token before proceeding and return it when done.
+       This limits concurrency to exactly N simultaneous operations — critical for
+       controlling load on databases or external APIs.</p>
+
+    <div class="code-wrap">
+        <div class="code-label">semaphore: limit concurrent API calls</div>
+        <pre><code class="language-php">&lt;?php
+
+Co\run(function () {
+
+    // Limit to 5 concurrent outbound HTTP calls
+    $semaphore = new Swoole\Coroutine\Channel(5);
+    for ($i = 0; $i < 5; $i++) {
+        $semaphore->push(true); // 5 tokens
+    }
+
+    $wg = new Swoole\Coroutine\WaitGroup();
+
+    // Launch 20 concurrent "tasks" — but only 5 run at a time
+    for ($i = 1; $i <= 20; $i++) {
+        $wg->add();
+        go(function () use ($semaphore, $wg, $i) {
+            // Acquire token (suspends if all 5 are taken)
+            $semaphore->pop();
+
+            try {
+                // Only 5 coroutines run this block simultaneously
+                Co::sleep(0.2); // simulate external API call
+                echo "Task #{$i} completed\n";
+            } finally {
+                // Always return token, even if exception occurs
+                $semaphore->push(true);
+                $wg->done();
+            }
+        });
+    }
+
+    $wg->wait();
+    echo "Total tokens remaining: " . $semaphore->length() . "\n"; // should be 5
+});</code></pre>
+    </div>
+
+    <!-- 4 -->
+    <h2>4. Pipeline Pattern</h2>
+
+    <p>Chain channels together to build a processing pipeline where each stage transforms data.
+       Stages run concurrently — while stage 2 processes item N, stage 1 is already fetching item N+1.</p>
+
+    <div class="code-wrap">
+        <div class="code-label">3-stage concurrent pipeline</div>
+        <pre><code class="language-php">&lt;?php
+
+Co\run(function () {
+
+    $fetch   = new Swoole\Coroutine\Channel(5);
+    $parse   = new Swoole\Coroutine\Channel(5);
+    $store   = new Swoole\Coroutine\Channel(5);
+
+    $DONE = null; // sentinel
+
+    // Stage 1: Fetch URLs
+    go(function () use ($fetch) {
+        $ids = range(1, 10);
+        foreach ($ids as $id) {
+            $client = new Swoole\Coroutine\Http\Client('jsonplaceholder.typicode.com', 443, true);
+            $client->get("/posts/{$id}");
+            $fetch->push(['id' => $id, 'raw' => $client->body]);
+        }
+        $fetch->push(null); // signal end
+    });
+
+    // Stage 2: Parse JSON
+    go(function () use ($fetch, $parse) {
+        while (($item = $fetch->pop()) !== null) {
+            $item['parsed'] = json_decode($item['raw'], true);
+            $parse->push($item);
+        }
+        $parse->push(null);
+    });
+
+    // Stage 3: Store (or process) results
+    go(function () use ($parse, $store) {
+        $count = 0;
+        while (($item = $parse->pop()) !== null) {
+            // Simulate async DB write
+            Co::sleep(0.01);
+            $count++;
+            echo "Stored post #{$item['id']}: " . ($item['parsed']['title'] ?? 'N/A') . "\n";
+        }
+        $store->push($count);
+    });
+
+    $total = $store->pop();
+    echo "Pipeline complete. Stored {$total} posts.\n";
+});</code></pre>
+    </div>
+
+    <!-- 5 -->
+    <h2>5. Rate Limiter with Channel + Timer</h2>
+
+    <p>For Pusher: you may need to limit how many events per second a client can push.
+       Here's a token bucket rate limiter using channels and timers.</p>
+
+    <div class="code-wrap">
+        <div class="code-label">token bucket rate limiter</div>
+        <pre><code class="language-php">&lt;?php
+
+class RateLimiter
+{
+    private Swoole\Coroutine\Channel $bucket;
+    private int $timerId;
+
+    public function __construct(
+        private int $rate,      // tokens per second
+        private int $burst      // max burst capacity
+    ) {
+        $this->bucket = new Swoole\Coroutine\Channel($burst);
+
+        // Fill bucket initially
+        for ($i = 0; $i < $burst; $i++) {
+            $this->bucket->push(true, 0); // non-blocking push
+        }
+
+        // Refill at rate tokens/second using a timer
+        // Timer runs in the event loop — not a coroutine, no blocking
+        $this->timerId = Swoole\Timer::tick(
+            (int)(1000 / $rate),  // milliseconds between tokens
+            function () {
+                if (!$this->bucket->isFull()) {
+                    $this->bucket->push(true, 0); // non-blocking
+                }
+            }
+        );
+    }
+
+    // Returns true if allowed, false if rate limited
+    public function acquire(float $timeout = 0): bool
+    {
+        return $this->bucket->pop($timeout) !== false;
+    }
+
+    public function stop(): void
+    {
+        Swoole\Timer::clear($this->timerId);
+        $this->bucket->close();
+    }
+}
+
+// Usage inside a WebSocket server's onMessage:
+// if (!$rateLimiter->acquire(0)) {
+//     $server->push($frame->fd, json_encode(['error' => 'rate_limited']));
+//     return;
+// }</code></pre>
+    </div>
+
+    <!-- 6 -->
+    <h2>6. Deadlock: How to Create and Avoid It</h2>
+
+    <div class="callout danger">
+        <div class="callout-title">Deadlock Example</div>
+        <p>Understanding deadlock patterns helps you recognise them in production when your server stops responding
+           for no apparent reason.</p>
+    </div>
+
+    <div class="code-wrap">
+        <div class="code-label">classic deadlock — both coroutines waiting on each other</div>
+        <pre><code class="language-php">&lt;?php
+
+Co\run(function () {
+
+    $a = new Swoole\Coroutine\Channel(1);
+    $b = new Swoole\Coroutine\Channel(1);
+
+    go(function () use ($a, $b) {
+        $a->pop();      // waiting for something from $a
+        $b->push('x');  // will never reach here
+    });
+
+    go(function () use ($a, $b) {
+        $b->pop();      // waiting for something from $b
+        $a->push('y');  // will never reach here
+    });
+
+    // DEADLOCK: both coroutines are waiting for each other.
+    // The event loop will run forever with nothing to do.
+    // Swoole does NOT detect this automatically — it's your responsibility.
+
+    // FIX 1: Use pop() with a timeout so stuck coroutines eventually unblock
+    // FIX 2: Always push before expecting a response (protocol ordering)
+    // FIX 3: Restructure so one side initiates (request/response pattern)
+});</code></pre>
+    </div>
+
+    <!-- Q&A -->
+    <h2>Q &amp; A</h2>
+    <div class="qa-section">
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> When should I use a Channel vs Redis pub/sub for communication?</summary>
+            <div class="qa-answer">
+                <p><strong>Channel</strong>: communication between coroutines <em>within the same worker process</em>.
+                Zero overhead, no serialization, instant. Use for: connection pool, job queue, rate limiter, producer/consumer within a request.
+                <strong>Redis pub/sub</strong>: communication <em>across worker processes</em>. Required for broadcasting a WebSocket message to
+                connections on different workers. Higher overhead (network round-trip + serialization) but necessary for multi-worker coordination.
+                For Pusher: channels within a worker, Redis pub/sub across workers.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> What happens if I push to a closed channel?</summary>
+            <div class="qa-answer">
+                <p><code>push()</code> to a closed channel returns <code>false</code> immediately (no exception). Similarly,
+                <code>pop()</code> from a closed empty channel returns <code>false</code> immediately. You must check the
+                return value. This makes closing a channel a clean way to signal shutdown — poison pills work, but
+                <code>close()</code> wakes all waiting coroutines at once without pushing N pills. Use <code>close()</code>
+                for shutdown, poison pills when you need the consumer to process the sentinel value itself.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> If a coroutine is suspended on pop() with a timeout and the channel receives data before timeout, does it wake immediately?</summary>
+            <div class="qa-answer">
+                <p>Yes — the coroutine wakes immediately when data is pushed, not when the timeout expires.
+                The timeout is a maximum wait duration, not a polling interval. This is the key efficiency property:
+                the event loop registers the coroutine as "waiting on this channel" and resumes it the instant
+                data arrives, with zero polling overhead.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> Can I use a channel as a mutex (capacity=1, always pop before critical section, push after)?</summary>
+            <div class="qa-answer">
+                <p>Yes, and it's idiomatic Swoole. Pre-fill a capacity-1 channel with one token.
+                Coroutines that want the critical section call <code>pop()</code> (acquiring the lock)
+                and push the token back with <code>push()</code> in a <code>finally</code> block (releasing the lock).
+                Coroutines that call <code>pop()</code> while the token is gone (lock held) will suspend until it's returned.
+                This is actually how the connection pool in Module 09 is built.</p>
+            </div>
+        </details>
+
+    </div>
+
+    <!-- PRACTICE -->
+    <h2>Practice</h2>
+    <div class="practice-section">
+        <div class="practice-title">Exercises</div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 1: Channel Backpressure Demo</h4>
+                <span class="badge badge-easy">Easy</span>
+            </div>
+            <p>Create a producer that generates 100 jobs at maximum speed and a consumer that takes 0.1s per job.
+               Use a channel of capacity 5. Add timestamps to your print statements.
+               Observe: the producer quickly fills the channel, then slows to match consumer speed.
+               Try capacity=100 — does the producer behavior change?</p>
+            <details class="hint">
+                <summary>Show hint</summary>
+                <div class="hint-body">When channel is full, push() suspends. With cap=5: producer fills 5 slots then waits for consumer. With cap=100: producer fills 100 slots quickly, then pauses. Both achieve the same throughput — 10 jobs/second — but different buffering behavior.</div>
+            </details>
+        </div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 2: Semaphore — Limit Concurrent DB Calls</h4>
+                <span class="badge badge-medium">Medium</span>
+            </div>
+            <p>Simulate a database with a maximum of 3 concurrent connections.
+               Use a semaphore (channel pre-filled with 3 tokens).
+               Launch 10 concurrent "queries" that each take 0.2s.
+               Verify: at most 3 are ever running simultaneously (add logging with timestamps).
+               Wall time should be: ceil(10/3) × 0.2 = ~0.8s, not 2s (sequential).</p>
+            <details class="hint">
+                <summary>Show hint</summary>
+                <div class="hint-body">Log "start" and "end" with microtime. Count how many "start" messages appear before the first "end" — it should be exactly 3. Always release in finally{} to prevent token loss on exception.</div>
+            </details>
+        </div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 3: Build a Job Queue Service</h4>
+                <span class="badge badge-hard">Hard</span>
+            </div>
+            <p>Build a Swoole HTTP server with two endpoints:
+               <code>POST /jobs</code> (body: <code>{"type":"email","to":"..."}</code>) pushes to a channel-based queue,
+               <code>GET /stats</code> returns queue length and processed count.
+               A background coroutine (started in WorkerStart) consumes the queue and processes jobs with a simulated 0.2s delay.
+               The HTTP endpoints should never block — even if the queue is full, respond with 429.</p>
+            <details class="hint">
+                <summary>Show hint</summary>
+                <div class="hint-body">Start the consumer coroutine inside onWorkerStart. Use a static channel reference accessible in onRequest. For the /stats endpoint, read chan->length() — no need for shared atomics since single-threaded.</div>
+            </details>
+        </div>
+
+    </div>
+
+    <div class="complete-bar">
+        <p>Done reading and running the exercises? Mark this module complete.</p>
+        <button class="btn-complete" id="btn-complete" data-module="03">Mark Complete</button>
+    </div>
+
+    <div class="page-nav">
+        <a href="02-coroutines.html">
+            <span class="nav-direction">Previous</span>
+            02 — Coroutines
+        </a>
+        <a href="04-async-io.html" class="next">
+            <span class="nav-direction">Next</span>
+            04 — Async I/O
+        </a>
+    </div>
+
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="assets/app.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

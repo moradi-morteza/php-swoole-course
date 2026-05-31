@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>07 — Redis Integration | PHP Swoole</title>
+    <link rel="stylesheet" href="assets/style.css">
+    <link rel="stylesheet" id="hl-theme" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+</head>
+<body>
+
+<nav class="top-nav">
+    <a href="index.html" class="nav-brand">⚡ PHP Swoole</a>
+    <ul class="nav-links">
+        <li><a href="index.html">Overview</a></li>
+        <li><a href="01-architecture.html">01 Architecture</a></li>
+        <li><a href="02-coroutines.html">02 Coroutines</a></li>
+        <li><a href="03-channels.html">03 Channels</a></li>
+        <li><a href="04-async-io.html">04 Async I/O</a></li>
+        <li><a href="05-http-server.html">05 HTTP Server</a></li>
+        <li><a href="06-websocket-server.html">06 WebSocket</a></li>
+        <li><a href="07-redis.html" class="active">07 Redis</a></li>
+        <li><a href="08-memory-management.html">08 Memory</a></li>
+        <li><a href="09-connection-pooling.html">09 Conn Pool</a></li>
+        <li><a href="10-task-workers.html">10 Task Workers</a></li>
+    </ul>
+    <button class="theme-toggle" id="theme-toggle">☀ Light</button>
+</nav>
+
+<main class="main">
+
+    <div class="page-header">
+        <div class="module-badge">Module 07</div>
+        <h1>Redis Integration</h1>
+        <p>Redis solves the hardest Pusher problem: broadcasting a message to WebSocket connections
+           distributed across multiple workers. It's also your session store, presence tracker, and rate limiter.</p>
+    </div>
+
+    <div class="goal-box">
+        <div class="goal-title">What you'll understand after this module</div>
+        <p>How to use phpredis + Swoole hooks for coroutine-safe Redis calls, building a pub/sub subscriber
+           coroutine that fans out messages to WebSocket clients, using Redis pipeline for batch operations,
+           Lua scripting for atomic operations, and designing the multi-worker broadcast architecture for Pusher.</p>
+    </div>
+
+    <!-- 1 -->
+    <h2>1. Redis in Swoole: Preferred Approach</h2>
+
+    <p>There are two ways to use Redis in Swoole:</p>
+
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr><th>Approach</th><th>How</th><th>Pros</th><th>Cons</th></tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td><strong>phpredis + hooks</strong></td>
+                    <td><code>SWOOLE_HOOK_REDIS</code></td>
+                    <td>Familiar API, same code as FPM, Predis/phpredis work as-is</td>
+                    <td>Needs SWOOLE_HOOK_REDIS flag</td>
+                </tr>
+                <tr>
+                    <td><strong>Swoole\Coroutine\Redis</strong></td>
+                    <td>Swoole's native client</td>
+                    <td>No hook needed, always coroutine-safe</td>
+                    <td>Different API, deprecated in Swoole 5.1+</td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+
+    <p><strong>Recommendation:</strong> Use <strong>phpredis with <code>SWOOLE_HOOK_ALL</code></strong>.
+       It works with all existing Redis libraries, is actively maintained, and will outlive Swoole's built-in client.</p>
+
+    <div class="code-wrap">
+        <div class="code-label">setup: phpredis with Swoole hooks</div>
+        <pre><code class="language-php">&lt;?php
+
+$server->set(['hook_flags' => SWOOLE_HOOK_ALL]);
+
+// OR enable specifically for Redis:
+$server->on('WorkerStart', function () {
+    Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_REDIS);
+});
+
+// Create connection in WorkerStart — persistent across requests within this worker
+// (Module 09 will show how to pool multiple connections)
+$server->on('WorkerStart', function ($server, $workerId) use (&$redis) {
+    Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL);
+
+    $redis = new Redis();
+    $redis->connect('127.0.0.1', 6379);
+    $redis->setOption(Redis::OPT_SERIALIZER, Redis::SERIALIZER_JSON);
+    $redis->setOption(Redis::OPT_READ_TIMEOUT, 0); // no timeout (required for pub/sub blocking reads)
+
+    echo "[worker #{$workerId}] Redis connected\n";
+});</code></pre>
+    </div>
+
+    <!-- 2 -->
+    <h2>2. Basic Coroutine-Safe Redis Operations</h2>
+
+    <div class="code-wrap">
+        <div class="code-label">common Redis operations — all yield to scheduler while waiting</div>
+        <pre><code class="language-php">&lt;?php
+
+// All of these suspend the coroutine during network I/O
+// and allow other coroutines to run — transparent with SWOOLE_HOOK_ALL
+
+// ─── String ────────────────────────────────────────────────────────
+$redis->set('session:abc', json_encode($userData), ['EX' => 3600]);
+$data = json_decode($redis->get('session:abc'), true);
+$redis->del('session:abc');
+$counter = $redis->incr('stats:messages_sent');
+
+// ─── Hash ──────────────────────────────────────────────────────────
+$redis->hset('user:1', 'name', 'Alice');
+$redis->hmset('user:1', ['name' => 'Alice', 'email' => 'alice@example.com']);
+$user = $redis->hgetall('user:1');
+
+// ─── Set ───────────────────────────────────────────────────────────
+// Track which users are in a presence channel
+$redis->sadd('channel:presence:my-room:members', 'user-1');
+$redis->srem('channel:presence:my-room:members', 'user-1');
+$members = $redis->smembers('channel:presence:my-room:members');
+$count   = $redis->scard('channel:presence:my-room:members');
+
+// ─── Sorted Set ────────────────────────────────────────────────────
+// Track last-seen time for online users
+$redis->zadd('online_users', time(), 'user-1');
+$onlineSince = time() - 300; // last 5 minutes
+$recentUsers = $redis->zrangebyscore('online_users', $onlineSince, '+inf');
+
+// ─── Expiry & Atomic ops ──────────────────────────────────────────
+$redis->expire('session:abc', 3600);  // renew TTL
+$existing = $redis->setnx('lock:job:42', '1'); // set-if-not-exists (distributed lock)
+if ($existing) {
+    $redis->expire('lock:job:42', 30);  // must expire: missing expire = permanent lock
+}
+
+// ─── Expire with pxat / exat (Swoole 5 / Redis 7) ────────────────
+$redis->set('temp', 'value', ['EX' => 60]);</code></pre>
+    </div>
+
+    <!-- 3 -->
+    <h2>3. Pub/Sub — The Inter-Worker Message Bus</h2>
+
+    <p>This is the most important pattern for your Pusher service. When worker #1 receives a
+       <code>POST /events</code> request, it publishes to Redis. Each worker has a background coroutine
+       subscribed to Redis, and when it receives the message, it broadcasts to its local WebSocket connections.</p>
+
+    <div class="diagram">Multi-Worker Broadcast Architecture:
+
+    Backend App (Laravel/Symfony)
+         │
+         │ POST /events  {"channel":"news", "event":"update", "data":{...}}
+         ▼
+    Swoole HTTP endpoint (Worker #0)
+         │
+         │ Redis PUBLISH swoole:channel:news message_json
+         ▼
+    Redis Pub/Sub
+         │
+    ┌────┴──────────────────────────────────────────┐
+    │  Every worker has a SUBSCRIBE coroutine        │
+    ▼                     ▼                     ▼    │
+    Worker #0            Worker #1           Worker #2
+    (publishes +         (subscriber         (subscriber
+     subscribes)          coroutine)          coroutine)
+         │                    │                   │
+    forward to           forward to           forward to
+    local WS clients     local WS clients     local WS clients
+         │                    │                   │
+    fd=1, fd=5           fd=2, fd=6           fd=3, fd=4
+                                                        │
+    All connections receive the broadcast, regardless of which worker they're on.</div>
+
+    <div class="callout warning">
+        <div class="callout-title">Pub/Sub Requires a Dedicated Connection</div>
+        <p>A Redis connection in <code>SUBSCRIBE</code> mode can <em>only</em> run pub/sub commands —
+           it cannot issue GET, SET, or any other commands. You need a <strong>separate Redis connection</strong>
+           for pub/sub subscribers. This is why the connection pool (Module 09) dedicates a separate slot for each
+           worker's subscriber connection.</p>
+    </div>
+
+    <div class="code-wrap">
+        <div class="code-label">pub/sub subscriber coroutine — one per worker</div>
+        <pre><code class="language-php">&lt;?php
+
+// This pattern should be called in onWorkerStart for each regular worker
+
+function startSubscriberCoroutine(
+    Swoole\WebSocket\Server $server,
+    int $workerId
+): void {
+    // Separate Redis connection ONLY for pub/sub
+    go(function () use ($server, $workerId) {
+        $sub = new Redis();
+        $sub->connect('127.0.0.1', 6379);
+        $sub->setOption(Redis::OPT_READ_TIMEOUT, 0); // MUST be 0 for blocking subscribe
+
+        // Subscribe to the Swoole-wide broadcast channel
+        // Messages here will be re-broadcast to local WebSocket connections
+        $sub->subscribe(['swoole:broadcast'], function (Redis $redis, string $chan, string $message) use ($server, $workerId) {
+
+            $payload = json_decode($message, true);
+            if (!$payload) return;
+
+            $wsChannel   = $payload['channel']  ?? '';
+            $event       = $payload['event']    ?? '';
+            $data        = $payload['data']     ?? [];
+            $excludeFd   = $payload['exclude_fd'] ?? null; // don't send back to publisher's client
+
+            if (!$wsChannel) return;
+
+            // Get all local subscribers to this WebSocket channel
+            $subscribers = ChannelManager::getSubscribers($wsChannel);
+
+            $wsMessage = json_encode([
+                'event'   => $event,
+                'channel' => $wsChannel,
+                'data'    => $data,
+            ]);
+
+            foreach ($subscribers as $fd) {
+                if ($fd === $excludeFd) continue;
+                if ($server->isEstablished($fd)) {
+                    $server->push($fd, $wsMessage);
+                }
+            }
+        });
+
+        // subscribe() blocks until the connection is closed
+        // If Redis disconnects, reconnect after a delay
+        echo "[worker #{$workerId}] Redis subscriber disconnected, reconnecting...\n";
+        Co::sleep(1.0);
+        startSubscriberCoroutine($server, $workerId); // restart
+    });
+}
+
+// ─── Publishing from HTTP endpoint ──────────────────────────────────
+
+function publishEvent(Redis $redis, string $channel, string $event, array $data, ?int $excludeFd = null): void
+{
+    $message = json_encode([
+        'channel'    => $channel,
+        'event'      => $event,
+        'data'       => $data,
+        'exclude_fd' => $excludeFd,
+    ]);
+
+    // PUBLISH returns the number of subscribers that received the message
+    $received = $redis->publish('swoole:broadcast', $message);
+    echo "Published to {$received} worker subscribers\n";
+}
+
+// ─── Full server setup ───────────────────────────────────────────────
+
+$server = new Swoole\WebSocket\Server('0.0.0.0', 9501);
+$server->set(['worker_num' => 4, 'hook_flags' => SWOOLE_HOOK_ALL]);
+
+// One Redis connection for regular ops, one for pub/sub subscriber
+$redis = null; // regular ops
+
+$server->on('WorkerStart', function ($server, $workerId) use (&$redis) {
+    global $redis;
+    if ($workerId >= $server->setting['worker_num']) return; // skip task workers
+
+    // Regular Redis connection (for GET/SET/HSET etc.)
+    $redis = new Redis();
+    $redis->connect('127.0.0.1', 6379);
+
+    // Start background subscriber coroutine
+    startSubscriberCoroutine($server, $workerId);
+});
+
+$server->on('Request', function ($req, $res) use ($server, &$redis) {
+    if ($req->server['request_method'] === 'POST'
+        && parse_url($req->server['request_uri'], PHP_URL_PATH) === '/events'
+    ) {
+        $body = json_decode($req->getContent(), true);
+        publishEvent($redis, $body['channel'], $body['event'], $body['data'] ?? []);
+        $res->end(json_encode(['ok' => true]));
+    }
+});</code></pre>
+    </div>
+
+    <!-- 4 -->
+    <h2>4. Pipeline: Batch Operations</h2>
+
+    <p>Redis pipeline sends multiple commands in one network round-trip. Essential when you need to write
+       many keys at once (e.g., storing event history, updating presence data for 100 users).</p>
+
+    <div class="code-wrap">
+        <div class="code-label">pipeline for batch writes</div>
+        <pre><code class="language-php">&lt;?php
+
+// Without pipeline: 100 SET commands = 100 round-trips
+$start = microtime(true);
+for ($i = 0; $i < 100; $i++) {
+    $redis->set("key:$i", "value:$i", ['EX' => 3600]);
+}
+echo "Sequential: " . round((microtime(true) - $start) * 1000) . "ms\n";
+
+// With pipeline: 100 SET commands = 1 round-trip
+$start = microtime(true);
+$pipe = $redis->pipeline();
+for ($i = 0; $i < 100; $i++) {
+    $pipe->set("key:$i", "value:$i", ['EX' => 3600]);
+}
+$results = $pipe->exec(); // sends all at once, returns array of results
+echo "Pipeline: " . round((microtime(true) - $start) * 1000) . "ms\n";
+
+// Real-world: store event for multiple channels at once
+function storeEventBatch(Redis $redis, array $events): void
+{
+    $pipe = $redis->pipeline();
+    $now  = time();
+
+    foreach ($events as $event) {
+        $key = "channel:{$event['channel']}:history";
+        $pipe->lpush($key, json_encode($event));
+        $pipe->ltrim($key, 0, 99);    // keep last 100 events
+        $pipe->expire($key, 86400);   // 24h TTL
+    }
+
+    $pipe->exec();
+}</code></pre>
+    </div>
+
+    <!-- 5 -->
+    <h2>5. Lua Scripts for Atomic Operations</h2>
+
+    <p>For operations that must be atomic (check-then-act), use Lua scripts.
+       Common use case: "subscribe user to channel if not already subscribed; return current member count."</p>
+
+    <div class="code-wrap">
+        <div class="code-label">atomic subscribe-and-count with Lua</div>
+        <pre><code class="language-php">&lt;?php
+
+// Lua script: add member to presence channel set, return new count
+// This is atomic — no race condition between SADD and SCARD
+$lua = <<<LUA
+local key = KEYS[1]
+local member = ARGV[1]
+local expiry = tonumber(ARGV[2])
+redis.call('SADD', key, member)
+redis.call('EXPIRE', key, expiry)
+return redis.call('SCARD', key)
+LUA;
+
+// Register script (returns SHA — cache this in your app)
+$sha = $redis->script('load', $lua);
+
+// Execute atomically
+$channelKey = 'presence:my-room:members';
+$memberData = json_encode(['user_id' => 42, 'name' => 'Alice', 'socket_id' => '123.456']);
+$count = $redis->evalsha($sha, [$channelKey, $memberData, 3600], 1);
+
+echo "Members in channel: $count\n";
+
+// ─── Distributed rate limit with Lua ────────────────────────────────
+
+$rateLimitScript = <<<LUA
+local key = KEYS[1]
+local limit = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local current = redis.call('INCR', key)
+if current == 1 then
+    redis.call('EXPIRE', key, window)
+end
+if current > limit then
+    return 0
+end
+return 1
+LUA;
+
+$rateSha = $redis->script('load', $rateLimitScript);
+
+// Check rate limit: 100 req/min per user
+function isRateLimited(Redis $redis, string $sha, string $userId): bool
+{
+    $key = "ratelimit:{$userId}:" . floor(time() / 60); // per-minute window
+    $allowed = $redis->evalsha($sha, [$key, 100, 60], 1);
+    return $allowed === 0;
+}</code></pre>
+    </div>
+
+    <!-- 6 -->
+    <h2>6. Reconnection Strategy</h2>
+
+    <div class="code-wrap">
+        <div class="code-label">robust Redis connection with auto-reconnect</div>
+        <pre><code class="language-php">&lt;?php
+
+class RedisConnection
+{
+    private ?Redis $redis = null;
+    private int $retries = 0;
+    private const MAX_RETRIES = 10;
+
+    public function __construct(
+        private string $host = '127.0.0.1',
+        private int    $port = 6379,
+        private int    $db   = 0
+    ) {}
+
+    public function get(): Redis
+    {
+        if ($this->redis === null) {
+            $this->connect();
+        }
+        return $this->redis;
+    }
+
+    private function connect(): void
+    {
+        while (true) {
+            try {
+                $this->redis = new Redis();
+                $this->redis->connect($this->host, $this->port, 2.0); // 2s connect timeout
+                $this->redis->select($this->db);
+                $this->retries = 0;
+                return;
+            } catch (RedisException $e) {
+                $this->redis = null;
+                $this->retries++;
+                $wait = min(2 ** $this->retries, 30); // exponential backoff, max 30s
+                echo "Redis connect failed (attempt {$this->retries}), waiting {$wait}s: {$e->getMessage()}\n";
+
+                if ($this->retries > self::MAX_RETRIES) {
+                    throw new RuntimeException("Redis permanently unavailable: {$e->getMessage()}");
+                }
+
+                Co::sleep($wait);
+            }
+        }
+    }
+
+    // Call this wrapper on every Redis command to handle mid-operation disconnects
+    public function exec(callable $fn): mixed
+    {
+        try {
+            return $fn($this->get());
+        } catch (RedisException $e) {
+            $this->redis = null; // force reconnect on next call
+            throw $e;
+        }
+    }
+}</code></pre>
+    </div>
+
+    <!-- Q&A -->
+    <h2>Q &amp; A</h2>
+    <div class="qa-section">
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> My pub/sub subscriber coroutine calls subscribe() which blocks. Won't this block my worker's event loop?</summary>
+            <div class="qa-answer">
+                <p>No — with <code>SWOOLE_HOOK_REDIS</code>, phpredis's blocking read is intercepted by Swoole. When no message
+                arrives, the coroutine suspends and the event loop continues processing WebSocket messages, HTTP requests, and timers.
+                When Redis delivers a message, epoll wakes the subscriber coroutine. This is exactly why you need
+                <code>setOption(Redis::OPT_READ_TIMEOUT, 0)</code> — a read timeout would cause <code>subscribe()</code> to throw
+                periodically. With timeout=0, it waits indefinitely (as a coroutine yield, not a thread block).</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> What happens if Redis is down when my server starts? Or if it goes down while running?</summary>
+            <div class="qa-answer">
+                <p>On start: if Redis is unavailable and you try to connect in <code>onWorkerStart</code>, the connection
+                will fail. The worker will still start but Redis calls will throw exceptions. Implement the reconnection wrapper above.
+                During operation: a Redis disconnect throws <code>RedisException</code>. Wrap your Redis calls in try/catch,
+                nullify the connection, and reconnect. For the pub/sub subscriber coroutine, the recursive restart pattern in
+                Section 3 handles this automatically. The key insight: a Redis outage should degrade your service
+                (no cross-worker broadcast) but not crash workers.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> Should I use Redis Streams instead of Pub/Sub for the inter-worker message bus?</summary>
+            <div class="qa-answer">
+                <p>Streams offer durability (messages persist until consumed) vs pub/sub's fire-and-forget (offline consumers miss messages).
+                For a Pusher-like service where messages are delivered to currently connected clients, pub/sub's behavior is correct —
+                if no worker is listening, the message is lost, which is fine (there are no clients to receive it anyway).
+                Use Streams when you need: guaranteed delivery, replay on reconnect, multiple independent consumer groups,
+                or auditing. For real-time broadcast to live connections, pub/sub has lower latency and simpler code.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> How many Redis connections does my Swoole server create with 4 workers?</summary>
+            <div class="qa-answer">
+                <p>With the pattern in this module: 2 per worker (1 regular + 1 pub/sub subscriber) = 8 total.
+                With a connection pool (Module 09), it could be more: pool_size × worker_num.
+                A Redis server handles thousands of connections, so 8 is trivial. However, if you scale to 50 Swoole instances
+                × 4 workers × 2 = 400 Redis connections, start considering Redis connection pooling or a Redis proxy like Twemproxy.</p>
+            </div>
+        </details>
+
+    </div>
+
+    <!-- PRACTICE -->
+    <h2>Practice</h2>
+    <div class="practice-section">
+        <div class="practice-title">Exercises</div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 1: Multi-Worker Broadcast</h4>
+                <span class="badge badge-medium">Medium</span>
+            </div>
+            <p>Build the full multi-worker broadcast architecture from this module.
+               Run with <code>worker_num=3</code>. Connect 6 WebSocket clients (2 per worker — verify via getmypid()).
+               Trigger an event via HTTP POST and verify all 6 clients receive it regardless of which worker they're on.
+               Log "published" and "received" events to stdout to confirm the pub/sub flow.</p>
+            <details class="hint">
+                <summary>Show hint</summary>
+                <div class="hint-body">To verify which worker a client is on: return getmypid() in the onOpen echo. Then open connections until you see different PIDs. Use the test HTML page from Module 06 and open 6 tabs.</div>
+            </details>
+        </div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 2: Presence Channel with Redis</h4>
+                <span class="badge badge-medium">Medium</span>
+            </div>
+            <p>When a client subscribes to a channel named <code>presence-room-1</code>:
+               (1) Add their socket_id to a Redis Set <code>presence:room-1:members</code>,
+               (2) Publish a <code>member_added</code> event to all subscribers,
+               (3) Return the current member list in the subscription success event.
+               When they disconnect: remove from Set and publish <code>member_removed</code>.
+               Test with multiple clients and verify the member list stays accurate.</p>
+        </div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 3: Redis Pipeline Performance</h4>
+                <span class="badge badge-easy">Easy</span>
+            </div>
+            <p>Write a benchmark that sets 10,000 keys, then reads them back.
+               Compare 3 approaches: (1) sequential commands, (2) pipeline, (3) 100 parallel coroutines each setting 100 keys.
+               Measure and print wall time for each. Which is fastest and why?</p>
+            <details class="hint">
+                <summary>Show hint</summary>
+                <div class="hint-body">Sequential: ~50-200ms. Pipeline: ~10-30ms. Parallel coroutines: ~20-60ms (limited by Redis single-threaded processing). Pipeline wins because it minimizes network round-trips. Coroutines win for latency (parallelism) but pipeline wins for throughput.</div>
+            </details>
+        </div>
+
+    </div>
+
+    <div class="complete-bar">
+        <p>Done reading and running the exercises? Mark this module complete.</p>
+        <button class="btn-complete" id="btn-complete" data-module="07">Mark Complete</button>
+    </div>
+
+    <div class="page-nav">
+        <a href="06-websocket-server.html">
+            <span class="nav-direction">Previous</span>
+            06 — WebSocket
+        </a>
+        <a href="08-memory-management.html" class="next">
+            <span class="nav-direction">Next</span>
+            08 — Memory Management
+        </a>
+    </div>
+
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="assets/app.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

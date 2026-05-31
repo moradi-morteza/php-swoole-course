@@ -1,0 +1,547 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>08 — Memory Management &amp; Leaks | PHP Swoole</title>
+    <link rel="stylesheet" href="assets/style.css">
+    <link rel="stylesheet" id="hl-theme" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+</head>
+<body>
+
+<nav class="top-nav">
+    <a href="index.html" class="nav-brand">⚡ PHP Swoole</a>
+    <ul class="nav-links">
+        <li><a href="index.html">Overview</a></li>
+        <li><a href="01-architecture.html">01 Architecture</a></li>
+        <li><a href="02-coroutines.html">02 Coroutines</a></li>
+        <li><a href="03-channels.html">03 Channels</a></li>
+        <li><a href="04-async-io.html">04 Async I/O</a></li>
+        <li><a href="05-http-server.html">05 HTTP Server</a></li>
+        <li><a href="06-websocket-server.html">06 WebSocket</a></li>
+        <li><a href="07-redis.html">07 Redis</a></li>
+        <li><a href="08-memory-management.html" class="active">08 Memory</a></li>
+        <li><a href="09-connection-pooling.html">09 Conn Pool</a></li>
+        <li><a href="10-task-workers.html">10 Task Workers</a></li>
+    </ul>
+    <button class="theme-toggle" id="theme-toggle">☀ Light</button>
+</nav>
+
+<main class="main">
+
+    <div class="page-header">
+        <div class="module-badge">Module 08</div>
+        <h1>Memory Management &amp; Leaks</h1>
+        <p>Memory leaks in Swoole are silent killers. A worker starts at 30MB, grows to 2GB over 6 hours,
+           then crashes — taking all its WebSocket connections with it. This module teaches you to prevent, detect, and fix them.</p>
+    </div>
+
+    <div class="goal-box">
+        <div class="goal-title">What you'll understand after this module</div>
+        <p>How PHP manages memory in long-running processes, the 6 most common Swoole memory leak patterns,
+           how to detect a leak with memory profiling, the tools available, and how to design code that
+           doesn't accumulate memory over time.</p>
+    </div>
+
+    <!-- 1 -->
+    <h2>1. PHP Memory Model in Long-Running Processes</h2>
+
+    <p>PHP uses <strong>reference counting</strong> for memory management.
+       Every value has a reference count (refcount). When refcount drops to 0, the memory is freed immediately.
+       This works perfectly in FPM because the process dies and everything is freed at exit.
+       In Swoole, you must understand what keeps refcounts elevated.</p>
+
+    <div class="code-wrap">
+        <div class="code-label">reference counting basics</div>
+        <pre><code class="language-php">&lt;?php
+
+// Normal: refcount goes 0 → freed immediately
+function processRequest(): void
+{
+    $data = ['user' => 'Alice', 'orders' => range(1, 1000)]; // allocated
+    doSomething($data);
+    // function returns → $data refcount=0 → freed immediately
+}
+
+// PROBLEM: something holds a reference after the function returns
+class OrderCache
+{
+    private static array $cache = []; // static = lives forever in this worker
+
+    public static function store(int $userId, array $orders): void
+    {
+        self::$cache[$userId] = $orders; // refcount of $orders increases
+        // $orders is now held by both the local var AND the static cache
+        // When function returns: local var freed, but cache still holds reference
+        // → NEVER freed until worker restarts
+    }
+}
+
+// After 100,000 requests, OrderCache::$cache has 100,000 entries × order data = LEAK</code></pre>
+    </div>
+
+    <!-- 2 -->
+    <h2>2. Circular References</h2>
+
+    <p>Reference counting cannot free circular references — two objects that point to each other both have
+       refcount > 0 even when nothing else references them. PHP's garbage collector (<code>gc_collect_cycles()</code>)
+       handles these, but it doesn't run automatically in Swoole as frequently as in FPM.</p>
+
+    <div class="code-wrap">
+        <div class="code-label">circular reference — the invisible leak</div>
+        <pre><code class="language-php">&lt;?php
+
+class Node
+{
+    public ?Node $parent = null;
+    public array $children = [];
+    public array $data;
+
+    public function __construct(array $data)
+    {
+        $this->data = $data;
+    }
+
+    public function addChild(Node $child): void
+    {
+        $this->children[] = $child;
+        $child->parent = $this; // CIRCULAR: child holds reference to parent
+    }
+}
+
+// When this function returns, $root has refcount=0 — but NOT freed!
+// Because $root → children[0] → parent → $root (circular)
+// PHP needs gc_collect_cycles() to detect and break this cycle
+function buildTree(): void
+{
+    $root = new Node(['type' => 'root']);
+    $child = new Node(['type' => 'child', 'payload' => str_repeat('x', 10000)]);
+    $root->addChild($child);
+    // $root, $child go out of scope — but memory is NOT freed immediately
+}
+
+// Called 10,000 times = 100MB+ sitting in memory waiting for GC
+
+// FIX 1: Call gc_collect_cycles() periodically
+// FIX 2: Weakly reference the parent:
+class NodeFixed
+{
+    public ?WeakReference $parent = null; // WeakReference doesn't increment refcount
+
+    public function addChild(NodeFixed $child): void
+    {
+        $this->children[] = $child;
+        $child->parent = WeakReference::create($this); // no circular strong reference
+    }
+}
+
+// FIX 3: Explicit cleanup
+function __destruct()
+{
+    $this->parent = null;  // break the cycle before GC needs to
+    $this->children = [];
+}</code></pre>
+    </div>
+
+    <!-- 3 -->
+    <h2>3. The 6 Most Common Swoole Memory Leak Patterns</h2>
+
+    <h3>Pattern 1: Unbounded Static Caches</h3>
+
+    <div class="code-wrap">
+        <div class="code-label">problem and fix</div>
+        <pre><code class="language-php">&lt;?php
+
+// LEAK: Static array grows without bound
+class UserCache
+{
+    private static array $users = [];
+
+    public static function get(int $id): ?array
+    {
+        if (!isset(self::$users[$id])) {
+            self::$users[$id] = fetchFromDb($id); // added but never removed
+        }
+        return self::$users[$id];
+    }
+}
+
+// FIX: Add size limit (LRU-style simple eviction)
+class UserCacheFixed
+{
+    private static array $users = [];
+    private const MAX = 1000;
+
+    public static function get(int $id): ?array
+    {
+        if (!isset(self::$users[$id])) {
+            if (count(self::$users) >= self::MAX) {
+                array_shift(self::$users); // evict oldest
+            }
+            self::$users[$id] = fetchFromDb($id);
+        }
+        return self::$users[$id];
+    }
+
+    public static function clear(): void { self::$users = []; }
+}</code></pre>
+    </div>
+
+    <h3>Pattern 2: Event Listeners Registered Per-Request</h3>
+
+    <div class="code-wrap">
+        <div class="code-label">growing event listener list</div>
+        <pre><code class="language-php">&lt;?php
+
+// LEAK: EventEmitter listeners grow on each request
+class EventEmitter
+{
+    private static array $listeners = [];
+
+    public static function on(string $event, callable $listener): void
+    {
+        self::$listeners[$event][] = $listener; // NEVER removed
+    }
+}
+
+// In your request handler (called per request):
+$server->on('Request', function ($req, $res) {
+    // BAD: registers a new listener on every request
+    EventEmitter::on('user.login', function ($user) {
+        // This closure captures $req and $res (10MB+ per request)
+        logLogin($user, $req->header['x-forwarded-for'] ?? '');
+    });
+    // After 10,000 requests: 10,000 closures, each holding request data
+});
+
+// FIX: Register listeners in onWorkerStart (once), not in onRequest
+$server->on('WorkerStart', function () {
+    EventEmitter::on('user.login', function ($user) {
+        // No request context captured — just the event data
+        logLogin($user);
+    });
+});</code></pre>
+    </div>
+
+    <h3>Pattern 3: Closures Capturing Large Objects</h3>
+
+    <div class="code-wrap">
+        <div class="code-label">closure captures more than you think</div>
+        <pre><code class="language-php">&lt;?php
+
+// LEAK: Closure captures $this (which holds large data)
+class RequestHandler
+{
+    private array $requestData; // potentially large
+
+    public function handle(): void
+    {
+        // This closure captures $this implicitly when you reference $this inside it
+        $callback = function () {
+            return $this->requestData; // $this captured → entire RequestHandler kept alive
+        };
+
+        // If this callback is stored somewhere static, $this is kept alive
+        static $callbacks = [];
+        $callbacks[] = $callback; // LEAK: $this held via closure
+    }
+}
+
+// FIX: Extract only what you need, not the entire object
+public function handle(): void
+{
+    $requestId = $this->requestData['id']; // extract scalar
+
+    $callback = function () use ($requestId) { // only captures a scalar
+        return $requestId;
+    };
+}</code></pre>
+    </div>
+
+    <h3>Pattern 4: ChannelManager Not Cleaned on Disconnect</h3>
+
+    <div class="code-wrap">
+        <div class="code-label">orphaned fd entries in data structures</div>
+        <pre><code class="language-php">&lt;?php
+
+// LEAK: If onClose doesn't fire (network error, bug), fds accumulate
+// See Module 06 — always call unsubscribeAll() in onClose AND in the heartbeat timer
+
+$server->on('Close', function ($server, $fd) {
+    ChannelManager::unsubscribeAll($fd); // critical — never skip this
+    PresenceManager::remove($fd);        // any per-connection state
+    AuthManager::invalidate($fd);        // clear auth tokens
+    unset($GLOBALS['lastPong'][$fd]);    // clear heartbeat tracking
+});</code></pre>
+    </div>
+
+    <h3>Pattern 5: Coroutine Context Not Cleared</h3>
+
+    <div class="code-wrap">
+        <div class="code-label">coroutine context holds objects beyond request lifetime</div>
+        <pre><code class="language-php">&lt;?php
+
+// The coroutine context lives as long as the coroutine exists
+// In onRequest, the coroutine ends when the handler returns — so context is freed
+// BUT: if you spawn background coroutines, their context persists
+
+// POTENTIAL LEAK: long-lived background coroutine with large context
+go(function () {
+    Co::getContext()['request_data'] = file_get_contents('/tmp/large-file.csv'); // 100MB!
+
+    // This coroutine runs for 10 minutes — the 100MB stays in its context
+    Co::sleep(600);
+});
+
+// FIX: Explicitly unset large objects from context when no longer needed
+go(function () {
+    $ctx = Co::getContext();
+    $ctx['data'] = loadLargeData();
+    processData($ctx['data']);
+    unset($ctx['data']); // free immediately after use
+
+    Co::sleep(600); // now sleeps with minimal memory footprint
+});</code></pre>
+    </div>
+
+    <h3>Pattern 6: ORM Identity Maps</h3>
+
+    <div class="code-wrap">
+        <div class="code-label">Doctrine, Eloquent, and other ORMs cache entities</div>
+        <pre><code class="language-php">&lt;?php
+
+// Doctrine's EntityManager keeps an identity map:
+// Every entity you load is cached in $em->getUnitOfWork()
+// In FPM: no problem (process dies after request)
+// In Swoole: after 100k requests, the UnitOfWork has 100k cached entities
+
+// FIX: Clear the entity manager after each request
+$server->on('Request', function ($req, $res) use ($em) {
+    try {
+        // ... handle request ...
+    } finally {
+        $em->clear(); // clear identity map — essential in Swoole
+        $em->getConnection()->close(); // return connection to pool
+    }
+});
+
+// For Eloquent (Laravel): similar issue with model event listeners
+// Use fresh model instances, avoid static $booted caches growing unbounded</code></pre>
+    </div>
+
+    <!-- 4 -->
+    <h2>4. Detection: Finding Leaks</h2>
+
+    <div class="code-wrap">
+        <div class="code-label">memory monitoring in production</div>
+        <pre><code class="language-php">&lt;?php
+
+// Log memory per worker on each request
+$server->on('Request', function ($req, $res) {
+    static $requestCount = 0;
+    $requestCount++;
+
+    // Log memory every 1000 requests
+    if ($requestCount % 1000 === 0) {
+        $mb = memory_get_usage(true) / 1024 / 1024;
+        error_log(sprintf(
+            "[worker %d] req=%d memory=%.1fMB peak=%.1fMB",
+            getmypid(),
+            $requestCount,
+            $mb,
+            memory_get_peak_usage(true) / 1024 / 1024
+        ));
+    }
+
+    // ... handle request
+});
+
+// Metrics endpoint: expose memory for monitoring (Prometheus, Grafana)
+$server->on('Request', function ($req, $res) {
+    if ($req->server['request_uri'] === '/metrics') {
+        $res->header('Content-Type', 'text/plain');
+        $res->end(
+            "swoole_memory_usage_bytes " . memory_get_usage(true) . "\n" .
+            "swoole_coroutine_num "       . Swoole\Coroutine::stats()['coroutine_num'] . "\n"
+        );
+        return;
+    }
+});</code></pre>
+    </div>
+
+    <div class="code-wrap">
+        <div class="code-label">detecting memory growth over time</div>
+        <pre><code class="language-bash"># Watch memory growth while hammering the server
+while true; do
+    curl -s http://localhost:9501/metrics | grep memory
+    sleep 5
+done
+
+# Apache bench: 100k requests, 50 concurrent
+ab -n 100000 -c 50 http://localhost:9501/
+
+# If memory grows steadily across requests, you have a leak.
+# With max_request=100000, a restart should reset it.
+# If memory grows within a single request handler run, the leak is in that handler.
+# Profile with:
+$start = memory_get_usage();
+// ... suspicious code ...
+$diff = memory_get_usage() - $start;
+echo "Delta: " . ($diff / 1024) . "KB\n";</code></pre>
+    </div>
+
+    <!-- 5 -->
+    <h2>5. Forcing Garbage Collection</h2>
+
+    <div class="code-wrap">
+        <div class="code-label">manual GC in hot paths</div>
+        <pre><code class="language-php">&lt;?php
+
+// Force GC to collect circular references
+// Call this periodically — NOT on every request (GC is expensive)
+$server->on('WorkerStart', function ($server, $workerId) {
+    Swoole\Timer::tick(60000, function () { // every 60 seconds
+        $before = memory_get_usage();
+        $cycles = gc_collect_cycles();
+        $after  = memory_get_usage();
+        $freed  = ($before - $after) / 1024;
+
+        if ($freed > 100) { // only log significant collections
+            error_log("[worker " . getmypid() . "] GC collected {$cycles} cycles, freed {$freed}KB");
+        }
+    });
+});
+
+// Check GC status
+$status = gc_status();
+echo "GC runs: {$status['runs']}\n";
+echo "Collected: {$status['collected']}\n";
+echo "Roots: {$status['roots']}\n";
+
+// Enable GC if it's been disabled somewhere
+gc_enable();
+echo "GC enabled: " . (gc_enabled() ? 'yes' : 'no') . "\n";</code></pre>
+    </div>
+
+    <!-- 6 -->
+    <h2>6. Memory Safety Checklist</h2>
+
+    <div class="callout info">
+        <div class="callout-title">Before Deploying to Production</div>
+        <ul>
+            <li>All static caches have a max size or TTL-based eviction</li>
+            <li>Event listeners are registered in <code>onWorkerStart</code>, not <code>onRequest</code></li>
+            <li><code>onClose</code> cleans up ALL per-connection state (ChannelManager, presence, auth)</li>
+            <li>ORM entity managers are cleared after each request</li>
+            <li>Coroutine contexts with large objects are explicitly <code>unset()</code> when done</li>
+            <li><code>max_request</code> is set as a safety valve</li>
+            <li>Memory metrics are exposed and monitored</li>
+            <li>A GC timer runs every 60s to collect circular references</li>
+            <li>Load test run for 30+ minutes shows flat memory (not linear growth)</li>
+        </ul>
+    </div>
+
+    <!-- Q&A -->
+    <h2>Q &amp; A</h2>
+    <div class="qa-section">
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> My memory grows by 1KB per request even after all my fixes. Is this a leak?</summary>
+            <div class="qa-answer">
+                <p>Possibly — but possibly not. PHP's allocator (<code>zend_mm</code>) doesn't always return freed memory to
+                the OS immediately; it reuses it for future allocations. What looks like growth in <code>memory_get_usage()</code>
+                might be PHP's allocator holding pages for efficiency. Use <code>memory_get_usage(true)</code> to see OS-level
+                allocation. A true leak shows steady growth over thousands of requests that never levels off.
+                A 1KB-per-request "leak" that plateaus after a few hundred requests is likely allocator behavior, not a leak.
+                Run for 100,000 requests and watch whether memory plateaus or keeps growing linearly.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> Can I use PHP's memory_limit in Swoole?</summary>
+            <div class="qa-answer">
+                <p>Yes, but it applies per-worker. If a worker hits its <code>memory_limit</code>, PHP throws a fatal error,
+                the worker crashes, and Manager respawns it. This is actually useful as a failsafe: set
+                <code>memory_limit=512M</code> in <code>php.ini</code>. If a worker grows beyond this due to a leak, it dies
+                and restarts cleanly rather than growing to fill all available RAM and killing the server.
+                Monitor your alerting for worker crashes — they indicate a leak issue to fix.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> In a Pusher service with 10,000 connections per worker, how much memory should I expect for ChannelManager?</summary>
+            <div class="qa-answer">
+                <p>Each WebSocket fd is a PHP integer (~40 bytes). Each channel subscription is one array entry: ~100 bytes
+                for the key + int. With 10,000 connections × average 3 channels per connection = 30,000 subscriptions.
+                The ChannelManager arrays: ~3MB per worker. That's very manageable.
+                The actual memory cost is the per-connection data you store elsewhere — if you store authentication tokens,
+                user profiles, or message history per connection, that grows with connection count.
+                Keep per-connection storage small: just fds, channel names, and small scalars.</p>
+            </div>
+        </details>
+
+    </div>
+
+    <!-- PRACTICE -->
+    <h2>Practice</h2>
+    <div class="practice-section">
+        <div class="practice-title">Exercises</div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 1: Write a Leaking Server, Then Fix It</h4>
+                <span class="badge badge-medium">Medium</span>
+            </div>
+            <p>Build a Swoole HTTP server that clearly leaks memory: use a static array that stores the
+               entire request data on each call and never cleans it. Use <code>ab -n 10000 -c 10</code> to hit it.
+               Log memory every 1000 requests. Observe the growth.
+               Then fix it: add a size limit to the static cache. Confirm memory stabilises.</p>
+        </div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 2: Circular Reference Detection</h4>
+                <span class="badge badge-medium">Medium</span>
+            </div>
+            <p>Create a class with a circular reference (parent ↔ child). Instantiate it 10,000 times in a loop
+               (no long-running server needed). After the loop: check <code>memory_get_usage()</code> — memory will be
+               high. Call <code>gc_collect_cycles()</code> — memory should drop significantly. Print before/after.
+               This proves PHP doesn't collect circular references automatically, but gc_collect_cycles() does.</p>
+        </div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 3: Memory Monitor Endpoint</h4>
+                <span class="badge badge-easy">Easy</span>
+            </div>
+            <p>Add a <code>GET /metrics</code> endpoint to your Swoole server that returns:
+               memory_usage, memory_peak, coroutine_num, coroutine_create_count, and gc_status().
+               Run ab with 100k requests in the background and watch <code>curl localhost:9501/metrics</code>
+               to see real-time memory and coroutine stats change.</p>
+        </div>
+
+    </div>
+
+    <div class="complete-bar">
+        <p>Done reading and running the exercises? Mark this module complete.</p>
+        <button class="btn-complete" id="btn-complete" data-module="08">Mark Complete</button>
+    </div>
+
+    <div class="page-nav">
+        <a href="07-redis.html">
+            <span class="nav-direction">Previous</span>
+            07 — Redis
+        </a>
+        <a href="09-connection-pooling.html" class="next">
+            <span class="nav-direction">Next</span>
+            09 — Connection Pooling
+        </a>
+    </div>
+
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="assets/app.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

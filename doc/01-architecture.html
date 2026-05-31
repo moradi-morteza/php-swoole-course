@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>01 — Architecture &amp; Process Model | PHP Swoole</title>
+    <link rel="stylesheet" href="assets/style.css">
+    <link rel="stylesheet" id="hl-theme" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+</head>
+<body>
+
+<nav class="top-nav">
+    <a href="index.html" class="nav-brand">⚡ PHP Swoole</a>
+    <ul class="nav-links">
+        <li><a href="index.html">Overview</a></li>
+        <li><a href="01-architecture.html" class="active">01 Architecture</a></li>
+        <li><a href="02-coroutines.html">02 Coroutines</a></li>
+        <li><a href="03-channels.html">03 Channels</a></li>
+        <li><a href="04-async-io.html">04 Async I/O</a></li>
+        <li><a href="05-http-server.html">05 HTTP Server</a></li>
+        <li><a href="06-websocket-server.html">06 WebSocket</a></li>
+        <li><a href="07-redis.html">07 Redis</a></li>
+        <li><a href="08-memory-management.html">08 Memory</a></li>
+        <li><a href="09-connection-pooling.html">09 Conn Pool</a></li>
+        <li><a href="10-task-workers.html">10 Task Workers</a></li>
+    </ul>
+    <button class="theme-toggle" id="theme-toggle">☀ Light</button>
+</nav>
+
+<main class="main">
+
+    <div class="page-header">
+        <div class="module-badge">Module 01</div>
+        <h1>Architecture &amp; Process Model</h1>
+        <p>Before writing a single line, you need to understand how Swoole works at the process level.
+           Every architectural decision — memory management, connection routing, worker isolation — flows from this model.</p>
+    </div>
+
+    <div class="goal-box">
+        <div class="goal-title">What you'll understand after this module</div>
+        <p>Why Swoole can hold 100,000 WebSocket connections while FPM cannot, how the master/worker/task
+           process hierarchy works, what happens to your PHP memory across requests, and the I/O multiplexing
+           mechanism underneath everything.</p>
+    </div>
+
+    <!-- 1 -->
+    <h2>1. The FPM Mental Model You Must Abandon</h2>
+
+    <p>In FPM, every request is a clean slate: process spawned, script runs, memory freed (or recycled).
+       You never think about memory accumulation because the lifecycle is short.</p>
+
+    <div class="compare-grid">
+        <div class="compare-box before">
+            <span class="compare-label">PHP-FPM (Stateless)</span>
+            <ul>
+                <li>New process (or recycled clean) per request</li>
+                <li>Memory freed after each request</li>
+                <li>Max ~500 concurrent (process count)</li>
+                <li>New DB/Redis connection per request</li>
+                <li>Perfect for traditional web apps</li>
+            </ul>
+        </div>
+        <div class="compare-box after">
+            <span class="compare-label">Swoole (Stateful)</span>
+            <ul>
+                <li>Workers live for hours or days</li>
+                <li>Memory <em>accumulates</em> — you manage it</li>
+                <li>100k+ concurrent connections per process</li>
+                <li>Persistent pooled connections</li>
+                <li>Required for real-time / WebSocket services</li>
+            </ul>
+        </div>
+    </div>
+
+    <p>For a Pusher-like service, FPM is architecturally impossible. You cannot hold a WebSocket connection open inside a
+       process that's expecting to die after the request. Swoole was built for exactly this use case.</p>
+
+    <!-- 2 -->
+    <h2>2. The Process Hierarchy</h2>
+
+    <p>Swoole runs as a multi-process system. Understanding each role is critical for debugging and tuning.</p>
+
+    <div class="diagram">┌──────────────────────────────────────────────────────────┐
+│                      Master Process                       │
+│  • Binds port, accepts TCP connections (via I/O loop)    │
+│  • Manages worker lifecycle: spawn, restart, signals     │
+│  • Does NOT run PHP application code                     │
+│  • Writes PID file; receives SIGTERM / SIGUSR1           │
+└───────────────────────┬──────────────────────────────────┘
+                        │ forks
+              ┌─────────▼──────────┐
+              │  Manager Process   │
+              │  • Watches workers │
+              │  • Respawns on     │
+              │    crash (SIGCHLD) │
+              └───┬─────────────┬──┘
+                  │ forks       │ forks
+    ┌─────────────▼───┐   ┌─────▼───────────────┐
+    │  Worker #0      │   │  Worker #1 … #N      │
+    │  Runs PHP code  │   │  Runs PHP code        │
+    │  Event loop     │   │  Event loop           │
+    │  Own memory     │   │  Own memory           │
+    └──────┬──────────┘   └─────────────────────-┘
+           │ forks (separate pool)
+    ┌──────▼───────────────┐
+    │  Task Worker #0…#M   │
+    │  CPU / blocking work │
+    │  No event loop       │
+    │  Synchronous PHP     │
+    └──────────────────────┘</div>
+
+    <div class="callout info">
+        <div class="callout-title">Key Insight</div>
+        <p>Master and Manager are pure C processes — they do not run PHP. Only Worker and Task Worker processes execute
+           PHP code. This is why Swoole can survive a PHP fatal error: Manager detects the dead worker and
+           spawns a new one within milliseconds.</p>
+    </div>
+
+    <!-- 3 -->
+    <h2>3. The Event Loop &amp; I/O Multiplexing</h2>
+
+    <p>Each worker embeds an event loop powered by <strong>epoll</strong> (Linux) or <strong>kqueue</strong> (macOS).
+       This is why one process can manage thousands of connections with a single thread.</p>
+
+    <div class="diagram">Worker Process — simplified event loop:
+
+    ┌──────────────────────────────────────────────────────┐
+    │  // epoll holds a list of watched file descriptors   │
+    │  while (true) {                                      │
+    │    events = epoll_wait(fd_list, timeout=100ms)       │
+    │                                                      │
+    │    foreach (events as fd => event) {                 │
+    │      EPOLLIN  → data ready to read → coroutine wake  │
+    │      EPOLLOUT → socket writable   → flush buffer     │
+    │      EPOLLHUP → connection closed → onClose()        │
+    │    }                                                 │
+    │                                                      │
+    │    run_pending_coroutine_resumptions()               │
+    │    run_expired_timers()                              │
+    │  }                                                   │
+    └──────────────────────────────────────────────────────┘
+
+    One thread. One loop. One process.
+    10,000 connections = 10,000 fd entries in epoll — ~50MB RAM.
+    10,000 threads (traditional) = ~80GB RAM (8MB stack each).</div>
+
+    <p>When a coroutine is waiting for I/O (a Redis read, a MySQL query, a <code>Co::sleep()</code>), the event loop
+       picks up other work. When the I/O completes, <code>epoll_wait</code> returns and the coroutine resumes.
+       <strong>No blocking. No context switching between OS threads.</strong></p>
+
+    <!-- 4 -->
+    <h2>4. Connection Routing: How Requests Reach Workers</h2>
+
+    <p>The master process accepts the TCP connection and dispatches it to a worker via <code>dispatch_mode</code>.</p>
+
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr><th>dispatch_mode</th><th>Behavior</th><th>Best For</th></tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td><code>1</code> — Round Robin</td>
+                    <td>Each connection goes to the next worker in sequence</td>
+                    <td>Stateless HTTP APIs</td>
+                </tr>
+                <tr>
+                    <td><code>2</code> — fd-fixed <em>(default)</em></td>
+                    <td><code>fd % worker_num</code> — same fd always hits same worker</td>
+                    <td><strong>WebSocket, TCP sessions — use this for Pusher</strong></td>
+                </tr>
+                <tr>
+                    <td><code>3</code> — Preempt</td>
+                    <td>Dispatch to the least-busy worker</td>
+                    <td>Long-running synchronous tasks</td>
+                </tr>
+                <tr>
+                    <td><code>5</code> — UID Hash</td>
+                    <td>Hash a custom UID for session affinity</td>
+                    <td>User-based session routing</td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+
+    <div class="callout warning">
+        <div class="callout-title">Critical for Pusher Architecture</div>
+        <p>With <code>dispatch_mode=2</code>, a WebSocket connection lives entirely in one worker.
+           If you want worker #0 to push a message to a connection on worker #1, it cannot do so directly —
+           there is no shared in-process memory. <strong>Redis pub/sub is the inter-worker message bus.</strong>
+           This is why Module 07 (Redis) is a hard prerequisite for building Pusher.</p>
+    </div>
+
+    <!-- 5 -->
+    <h2>5. Worker Memory Model in Detail</h2>
+
+    <p>This is the single most important thing to internalize before writing production Swoole code.</p>
+
+    <div class="diagram">Worker Process memory timeline:
+
+    WorkerStart fires → PHP runtime initialized
+         │
+         ▼
+    Bootstrap code runs ONCE per worker lifetime:
+      - Composer autoloader
+      - Config parsing
+      - DB / Redis connections established
+      - Class definitions loaded into opcache
+         │
+         ▼
+    ┌─────────────────────────────────────────────┐
+    │ Request 1 → onRequest($req, $res) called     │
+    │  Local vars ($x, $y) → freed on return       │
+    │  static $cache, class properties → PERSIST   │
+    └─────────────────────────────────────────────┘
+         │
+         ▼ (same worker process, same memory)
+    ┌─────────────────────────────────────────────┐
+    │ Request 2 → same worker                      │
+    │  static $cache still populated              │ ← intentional: cache warms up
+    │  User A's data from Request 1 still in RAM  │ ← DANGER if not cleaned up
+    └─────────────────────────────────────────────┘
+         │
+         ▼ (after max_request requests)
+    Worker process exits cleanly → Manager respawns it
+    All memory freed. Fresh start.</div>
+
+    <div class="callout danger">
+        <div class="callout-title">Static Variables Persist Across Requests</div>
+        <p>Any <code>static</code> variable, class-level property, or global modified during request handling
+           will still be set on the next request. In FPM this is harmless — in Swoole it causes data leakage
+           between users and memory growth. Module 08 covers detection and prevention patterns.</p>
+    </div>
+
+    <!-- 6 -->
+    <h2>6. A Minimal Working Server</h2>
+
+    <p>See the process model in action. After running this, check <code>ps aux | grep php</code>.</p>
+
+    <div class="code-wrap">
+        <div class="code-label">server.php</div>
+        <pre><code class="language-php">&lt;?php
+
+$server = new Swoole\Http\Server('0.0.0.0', 9501);
+
+$server->set([
+    'worker_num'      => 4,
+    'task_worker_num' => 2,
+    'max_request'     => 100000,  // restart worker after N requests (anti-leak safety valve)
+    'max_request_grace' => 1000,  // Swoole 5: jitter ±N to avoid thundering herd restarts
+]);
+
+$server->on('Start', function (Swoole\Http\Server $server) {
+    echo "Master PID: {$server->master_pid}\n";
+    echo "Manager PID: {$server->manager_pid}\n";
+    file_put_contents('/tmp/swoole.pid', $server->master_pid);
+});
+
+$server->on('WorkerStart', function (Swoole\Http\Server $server, int $workerId) {
+    $type = ($workerId >= $server->setting['worker_num']) ? 'task-worker' : 'worker';
+    echo "[{$type} #{$workerId}] started | PID=" . getmypid() . "\n";
+    // Ideal place: init DB connections, load config, warm caches
+});
+
+$server->on('WorkerStop', function (Swoole\Http\Server $server, int $workerId) {
+    // Release resources before the worker exits
+    echo "[worker #{$workerId}] stopping\n";
+});
+
+$server->on('WorkerError', function (
+    Swoole\Http\Server $server,
+    int $workerId, int $workerPid, int $exitCode, int $signal
+) {
+    // Worker crashed — Swoole auto-respawns. Log this to your monitoring.
+    echo "[worker #{$workerId}] CRASHED | pid={$workerPid} exit={$exitCode} signal={$signal}\n";
+});
+
+$server->on('Request', function (Swoole\Http\Request $req, Swoole\Http\Response $res) {
+    $res->header('Content-Type', 'text/plain');
+    $res->end("Served by PID: " . getmypid() . "\n");
+});
+
+$server->start();</code></pre>
+    </div>
+
+    <div class="code-wrap">
+        <div class="code-label">terminal — observe the process tree</div>
+        <pre><code class="language-bash">php server.php &amp;
+
+# Count processes: 1 master + 1 manager + 4 workers + 2 task workers = 8
+ps aux | grep php
+
+# pstree shows the hierarchy clearly:
+pstree -p $(cat /tmp/swoole.pid)
+
+# Kill a worker, watch Manager respawn it:
+kill -9 &lt;one_worker_pid&gt;
+# New worker appears within 100ms
+
+# Graceful reload (respawn workers one by one, zero downtime):
+kill -USR1 $(cat /tmp/swoole.pid)
+
+# Graceful shutdown:
+kill -TERM $(cat /tmp/swoole.pid)</code></pre>
+    </div>
+
+    <!-- 7 -->
+    <h2>7. Configuration That Matters in Production</h2>
+
+    <div class="code-wrap">
+        <div class="code-label">production settings</div>
+        <pre><code class="language-php">&lt;?php
+
+$server->set([
+    // Worker count: for I/O-bound (WebSocket, DB, Redis) → 2× CPU cores
+    //               for CPU-bound (encoding, hashing)    → 1× CPU cores
+    'worker_num'           => swoole_cpu_num() * 2,
+    'task_worker_num'      => 4,   // for offloaded blocking/CPU tasks
+
+    // Anti-leak: restart workers after this many requests
+    'max_request'          => 100000,
+    'max_request_grace'    => 1000,  // stagger restarts to avoid all workers dying together
+
+    // Connection limits (ensure OS ulimit -n > this value)
+    'max_connection'       => 100000,
+
+    // Coroutine engine
+    'enable_coroutine'     => true,
+    'max_coroutine'        => 100000,  // per-worker coroutine limit
+    'hook_flags'           => SWOOLE_HOOK_ALL,  // makes blocking PHP I/O coroutine-safe
+
+    // WebSocket tuning (critical for Pusher)
+    'open_websocket_protocol'  => true,
+    'websocket_compression'    => true,  // per-message deflate
+    'open_tcp_nodelay'         => true,  // disable Nagle algorithm → lower latency
+
+    // Graceful reload
+    'reload_async'         => true,
+    'max_wait_time'        => 60,  // wait up to 60s for in-flight requests to finish
+
+    // Logging
+    'log_level'            => SWOOLE_LOG_WARNING,  // INFO in dev, WARNING/ERROR in prod
+    'log_file'             => '/var/log/swoole.log',
+]);</code></pre>
+    </div>
+
+    <!-- Q&A -->
+    <h2>Q &amp; A</h2>
+    <div class="qa-section">
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> With 4 workers and 10,000 WebSocket connections, how are connections distributed and why does it matter?</summary>
+            <div class="qa-answer">
+                <p>With <code>dispatch_mode=2</code> (fd-based), connections are distributed by <code>fd % worker_num</code> — roughly 2,500 per worker.
+                Each worker independently manages those connections in its own event loop. The critical implication: when worker #0
+                needs to push a message to a connection on worker #2, it cannot access it directly because workers have isolated memory.
+                You need Redis pub/sub as a cross-worker message bus. This is the core architectural reason Swoole + Redis is the
+                standard pattern for real-time services.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> What exactly happens when a worker crashes? Are in-flight coroutines lost?</summary>
+            <div class="qa-answer">
+                <p>Yes — all coroutines in that worker are lost instantly. The OS closes all file descriptors belonging to the
+                dead process, which drops all WebSocket connections routed to that worker. The Manager process detects the crash
+                via <code>SIGCHLD</code> and spawns a fresh worker within ~50ms. The new worker fires <code>WorkerStart</code> and
+                is ready for new connections. Your client-side code must handle disconnects with reconnect logic and exponential
+                backoff. This is also why worker crash events should be wired into your alerting — it's a leading indicator of
+                memory or code issues.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> Why use a Manager process? Why not have Master manage workers directly?</summary>
+            <div class="qa-answer">
+                <p>Separation of concerns and fault isolation. The Master process runs the I/O event loop handling tens of
+                thousands of connections — it must never block or crash. If Master also supervised worker processes, a bug in
+                the supervisor logic could freeze the entire accept loop. The Manager is a simple, purpose-built C process that
+                does exactly one thing: monitor workers via <code>waitpid()</code> and respawn on death. This keeps Master lean
+                and crash-resilient.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> Why is max_request not 0 (disabled) by default? Shouldn't well-written code not leak?</summary>
+            <div class="qa-answer">
+                <p>Every third-party library you add was written for FPM — the authors never considered that objects might
+                live across requests. Common culprits: ORM identity maps that grow unbounded, event dispatchers that accumulate
+                per-request listeners, loggers that hold request context, lazy-loaded class registries. <code>max_request</code>
+                is a safety valve, not an excuse for sloppy code. Set it high (100k+) so restarts are rare, but leave it enabled.
+                The <code>max_request_grace</code> jitter in Swoole 5 prevents all workers from restarting simultaneously
+                (thundering herd).</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> What's the practical difference between SIGUSR1 and SIGTERM for Swoole?</summary>
+            <div class="qa-answer">
+                <p><code>SIGUSR1</code> (or <code>SIGUSR2</code> for task workers) triggers a graceful reload: workers are
+                replaced one by one, waiting up to <code>max_wait_time</code> seconds for in-flight requests to finish before
+                the old worker is killed. New workers start with fresh PHP code. Zero downtime — existing connections continue
+                on old workers while new connections go to new workers. <code>SIGTERM</code> begins graceful shutdown of the
+                entire server. <code>SIGKILL</code> is an immediate kill — avoid it in production as it drops all connections
+                instantly without cleanup.</p>
+            </div>
+        </details>
+
+    </div>
+
+    <!-- PRACTICE -->
+    <h2>Practice</h2>
+    <div class="practice-section">
+        <div class="practice-title">Exercises — run these, observe the behavior</div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 1: Observe the Process Tree</h4>
+                <span class="badge badge-easy">Easy</span>
+            </div>
+            <p>Run the minimal server with <code>worker_num=3, task_worker_num=1</code>.
+               Use <code>ps aux | grep php</code> and <code>pstree</code> to identify all 6 processes (master, manager, 3 workers, 1 task).
+               Kill one worker with <code>kill -9</code> and observe the respawn within milliseconds.</p>
+            <details class="hint">
+                <summary>Show hint</summary>
+                <div class="hint-body">Expected count: 1 + 1 + 3 + 1 = 6. The respawn is very fast; run <code>watch -n0.2 'ps aux | grep php | grep -v grep'</code> to see it live.</div>
+            </details>
+        </div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 2: Static Variable Persistence</h4>
+                <span class="badge badge-easy">Easy</span>
+            </div>
+            <p>In <code>onRequest</code>, use <code>static $count = 0; $count++;</code> and return the count.
+               Hit the server 10 times with <code>for i in $(seq 10); do curl -s localhost:9501; done</code>.
+               Notice the count grows per worker. Set <code>max_request=3</code> and see it reset at request 4.
+               This is the FPM vs Swoole memory model in 5 lines of code.</p>
+            <details class="hint">
+                <summary>Show hint</summary>
+                <div class="hint-body">With 2 workers, requests alternate between workers — so each worker's count increments independently. You'll see counts like 1,1,2,2,3,3 not 1,2,3,4,5,6.</div>
+            </details>
+        </div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 3: Dispatch Mode Affinity</h4>
+                <span class="badge badge-medium">Medium</span>
+            </div>
+            <p>Run with <code>worker_num=4, dispatch_mode=2</code>. Return <code>getmypid()</code> from onRequest.
+               Make 20 requests with <code>curl --keepalive-time 60 -s localhost:9501</code> in a loop.
+               Does the PID stay the same? Start fresh connection loop — different PID? Now try <code>dispatch_mode=1</code> and compare.</p>
+            <details class="hint">
+                <summary>Show hint</summary>
+                <div class="hint-body">With mode=2: same TCP connection → same worker (stable PID). New TCP connection → hashes to a specific worker by fd. With mode=1: requests cycle through workers regardless of connection identity.</div>
+            </details>
+        </div>
+
+    </div>
+
+    <!-- COMPLETE -->
+    <div class="complete-bar">
+        <p>Done reading and running the exercises? Mark this module complete.</p>
+        <button class="btn-complete" id="btn-complete" data-module="01">Mark Complete</button>
+    </div>
+
+    <div class="page-nav">
+        <a href="index.html">
+            <span class="nav-direction">Previous</span>
+            Overview
+        </a>
+        <a href="02-coroutines.html" class="next">
+            <span class="nav-direction">Next</span>
+            02 — Coroutines Deep Dive
+        </a>
+    </div>
+
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="assets/app.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

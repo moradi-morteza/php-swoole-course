@@ -1,0 +1,535 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>10 — Task Workers &amp; Timers | PHP Swoole</title>
+    <link rel="stylesheet" href="assets/style.css">
+    <link rel="stylesheet" id="hl-theme" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+</head>
+<body>
+
+<nav class="top-nav">
+    <a href="index.html" class="nav-brand">⚡ PHP Swoole</a>
+    <ul class="nav-links">
+        <li><a href="index.html">Overview</a></li>
+        <li><a href="01-architecture.html">01 Architecture</a></li>
+        <li><a href="02-coroutines.html">02 Coroutines</a></li>
+        <li><a href="03-channels.html">03 Channels</a></li>
+        <li><a href="04-async-io.html">04 Async I/O</a></li>
+        <li><a href="05-http-server.html">05 HTTP Server</a></li>
+        <li><a href="06-websocket-server.html">06 WebSocket</a></li>
+        <li><a href="07-redis.html">07 Redis</a></li>
+        <li><a href="08-memory-management.html">08 Memory</a></li>
+        <li><a href="09-connection-pooling.html">09 Conn Pool</a></li>
+        <li><a href="10-task-workers.html" class="active">10 Task Workers</a></li>
+    </ul>
+    <button class="theme-toggle" id="theme-toggle">☀ Light</button>
+</nav>
+
+<main class="main">
+
+    <div class="page-header">
+        <div class="module-badge">Module 10</div>
+        <h1>Task Workers &amp; Timers</h1>
+        <p>Task Workers run CPU-bound work in separate processes so they can't starve the event loop.
+           Timers schedule recurring work without a separate cron process.
+           Together they handle everything coroutines can't: hashing, image processing, background jobs.</p>
+    </div>
+
+    <div class="goal-box">
+        <div class="goal-title">What you'll understand after this module</div>
+        <p>When to use task workers vs coroutines vs dedicated processes, all three dispatch methods
+           (task / taskwait / taskCo), the onTask/onFinish lifecycle, building a background job system,
+           and using Timer::tick/after for scheduled maintenance work in your Pusher service.</p>
+    </div>
+
+    <!-- 1 -->
+    <h2>1. Why Task Workers Exist</h2>
+
+    <p>Coroutines solve I/O concurrency but they cannot parallelize CPU work.
+       A bcrypt hash takes 200ms of CPU — during that time, no other coroutine in the worker can run.
+       Task Workers are separate processes with no event loop — they can block freely.</p>
+
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr><th>Use Case</th><th>Best Approach</th><th>Why</th></tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td>MySQL/Redis query</td>
+                    <td>Coroutine + hook</td>
+                    <td>I/O-bound, coroutine suspends cleanly</td>
+                </tr>
+                <tr>
+                    <td>External HTTP call</td>
+                    <td>Coroutine + hook</td>
+                    <td>I/O-bound, parallel with WaitGroup</td>
+                </tr>
+                <tr>
+                    <td>password_hash(bcrypt)</td>
+                    <td><strong>Task Worker</strong></td>
+                    <td>CPU-bound, blocks 100–300ms</td>
+                </tr>
+                <tr>
+                    <td>Image resize / ffmpeg</td>
+                    <td><strong>Task Worker</strong></td>
+                    <td>CPU-bound, uses C extension that can't be hooked</td>
+                </tr>
+                <tr>
+                    <td>Send email (non-blocking)</td>
+                    <td><strong>Task Worker</strong> or channel queue</td>
+                    <td>Decouple from request — fire and forget</td>
+                </tr>
+                <tr>
+                    <td>Webhook delivery</td>
+                    <td>Coroutine (with retry)</td>
+                    <td>HTTP I/O — hook handles it</td>
+                </tr>
+                <tr>
+                    <td>PDF generation</td>
+                    <td><strong>Task Worker</strong></td>
+                    <td>CPU + blocking libs (wkhtmltopdf, etc.)</td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+
+    <div class="callout warning">
+        <div class="callout-title">Task Workers Don't Have an Event Loop</div>
+        <p>Task workers run synchronous PHP. You cannot use coroutines, channels, or <code>Co::sleep()</code> inside them.
+           They ARE allowed to make blocking I/O calls (PDO, curl, etc.) — that's the whole point.
+           If you need coroutine features inside a task, use <code>Co\run()</code> to create a one-shot event loop.</p>
+    </div>
+
+    <!-- 2 -->
+    <h2>2. Three Dispatch Methods</h2>
+
+    <h3>Method 1: task() — Fire and Forget</h3>
+
+    <div class="code-wrap">
+        <div class="code-label">task() — async, no result needed</div>
+        <pre><code class="language-php">&lt;?php
+
+$server = new Swoole\Http\Server('0.0.0.0', 9501);
+
+$server->set([
+    'worker_num'      => 4,
+    'task_worker_num' => 2,
+]);
+
+$server->on('Task', function (Swoole\Http\Server $server, Swoole\Server\Task $task) {
+    // Runs in a task worker process — can block freely
+    $data = $task->data;
+
+    switch ($data['type']) {
+
+        case 'send_email':
+            // mail() blocks — fine in task worker
+            mail($data['to'], $data['subject'], $data['body']);
+            $task->finish(['sent' => true]); // notify onFinish
+            break;
+
+        case 'hash_password':
+            $hash = password_hash($data['password'], PASSWORD_BCRYPT, ['cost' => 12]);
+            $task->finish(['hash' => $hash]);
+            break;
+
+        case 'resize_image':
+            // CPU-intensive — completely fine here
+            $img = imagecreatefromjpeg($data['src']);
+            $resized = imagescale($img, $data['width']);
+            imagejpeg($resized, $data['dst'], 85);
+            imagedestroy($img);
+            imagedestroy($resized);
+            $task->finish(['path' => $data['dst']]);
+            break;
+    }
+});
+
+$server->on('Finish', function (Swoole\Http\Server $server, int $taskId, mixed $result) {
+    // Called in the Worker process that dispatched the task
+    // result is whatever $task->finish() was called with
+    echo "Task #{$taskId} finished: " . json_encode($result) . "\n";
+});
+
+$server->on('Request', function ($req, $res) use ($server) {
+
+    // Fire and forget — don't wait for result
+    // task() returns the task ID immediately
+    $taskId = $server->task([
+        'type' => 'send_email',
+        'to'   => $req->post['email'] ?? 'test@example.com',
+        'subject' => 'Welcome!',
+        'body'    => 'Thanks for signing up.',
+    ]);
+
+    // Worker continues immediately — email sent in background
+    $res->end(json_encode(['ok' => true, 'task_id' => $taskId]));
+});
+
+$server->start();</code></pre>
+    </div>
+
+    <h3>Method 2: taskwait() — Synchronous Wait (Caution!)</h3>
+
+    <div class="code-wrap">
+        <div class="code-label">taskwait() — blocks the WORKER (not just the coroutine)</div>
+        <pre><code class="language-php">&lt;?php
+
+$server->on('Request', function ($req, $res) use ($server) {
+
+    // taskwait() blocks the entire worker coroutine scheduler
+    // while waiting for the task result.
+    // Other requests on this worker CANNOT be processed during this wait.
+    // Use taskCo() instead for coroutine-safe waiting.
+
+    // Only acceptable in low-traffic scenarios or when you NEED synchronous behavior
+    $result = $server->taskwait(
+        ['type' => 'hash_password', 'password' => $req->post['pw']],
+        5.0  // timeout in seconds
+    );
+
+    if ($result === false) {
+        $res->status(500);
+        $res->end('Task timeout');
+        return;
+    }
+
+    $res->end(json_encode(['hash' => $result['hash']]));
+});</code></pre>
+    </div>
+
+    <h3>Method 3: taskCo() — Coroutine-Safe (Recommended)</h3>
+
+    <div class="code-wrap">
+        <div class="code-label">taskCo() — suspends the coroutine, not the whole worker</div>
+        <pre><code class="language-php">&lt;?php
+
+$server->on('Request', function ($req, $res) use ($server) {
+
+    // taskCo() dispatches to a task worker AND suspends the current coroutine
+    // Other requests can be processed on this worker while we wait
+    // This is the correct pattern for coroutine-based code
+
+    $result = $server->taskCo(
+        ['type' => 'hash_password', 'password' => $req->post['pw'] ?? ''],
+        5.0  // timeout
+    );
+
+    if (!$result) {
+        $res->status(500);
+        $res->end('Hashing failed');
+        return;
+    }
+
+    $res->end(json_encode(['hash' => $result['hash']]));
+});
+
+// ─── Parallel task dispatch ────────────────────────────────────────
+
+$server->on('Request', function ($req, $res) use ($server) {
+
+    // Dispatch multiple tasks and wait for all
+    // taskCo() with array dispatches N tasks concurrently to N task workers
+    $tasks = [
+        ['type' => 'resize_image', 'src' => '/tmp/a.jpg', 'dst' => '/tmp/a-thumb.jpg', 'width' => 200],
+        ['type' => 'resize_image', 'src' => '/tmp/b.jpg', 'dst' => '/tmp/b-thumb.jpg', 'width' => 200],
+        ['type' => 'resize_image', 'src' => '/tmp/c.jpg', 'dst' => '/tmp/c-thumb.jpg', 'width' => 200],
+    ];
+
+    // Wait for all 3 tasks — but only as long as the slowest one
+    $results = $server->taskCo($tasks, 10.0);
+
+    $res->end(json_encode(['thumbnails' => array_column($results, 'path')]));
+});</code></pre>
+    </div>
+
+    <!-- 3 -->
+    <h2>3. Timers</h2>
+
+    <p>Timers run callbacks in the event loop at fixed intervals.
+       They're ideal for recurring maintenance tasks: heartbeats (Module 06), GC cycles (Module 08),
+       metrics collection, cache eviction, stale connection cleanup.</p>
+
+    <div class="code-wrap">
+        <div class="code-label">Timer API</div>
+        <pre><code class="language-php">&lt;?php
+
+// Timer::tick — repeating
+$id = Swoole\Timer::tick(
+    1000,               // interval in milliseconds
+    function () {
+        echo "Tick at " . date('H:i:s') . "\n";
+    }
+);
+
+// Timer::after — one-shot
+Swoole\Timer::after(
+    5000,               // fire once after 5 seconds
+    function () {
+        echo "One-shot timer fired\n";
+    }
+);
+
+// Cancel a timer
+Swoole\Timer::clear($id);
+
+// Cancel ALL timers (useful in cleanup)
+Swoole\Timer::clearAll();
+
+// List active timers
+$timers = Swoole\Timer::list();
+foreach ($timers as $timerId) {
+    $info = Swoole\Timer::info($timerId);
+    echo "Timer #{$timerId}: interval={$info['interval']}ms, exec_count={$info['exec_count']}\n";
+}
+
+// ─── Important: timers are per-worker ────────────────────────────────
+// Create timers in onWorkerStart to ensure each worker has its own timer
+// Do NOT create timers in onStart (that's the master process — no PHP event loop)</code></pre>
+    </div>
+
+    <!-- 4 -->
+    <h2>4. Background Job System with Timers</h2>
+
+    <p>For your Pusher service, you need scheduled jobs: clean up expired presence channels,
+       purge old event history, check for stale connections, send scheduled broadcasts.</p>
+
+    <div class="code-wrap">
+        <div class="code-label">scheduled maintenance jobs in a Pusher service</div>
+        <pre><code class="language-php">&lt;?php
+
+$server->on('WorkerStart', function (Swoole\WebSocket\Server $server, int $workerId) use (&$redis) {
+
+    if ($workerId >= $server->setting['worker_num']) return;
+
+    // ─── Job 1: Clean stale WebSocket connections (every 30s) ─────────
+    Swoole\Timer::tick(30000, function () use ($server) {
+        $cleaned = 0;
+        foreach ($server->connections as $fd) {
+            if (!$server->isEstablished($fd)) {
+                // fd is no longer connected but still in our data structures
+                ChannelManager::unsubscribeAll($fd);
+                $cleaned++;
+            }
+        }
+        if ($cleaned > 0) {
+            echo "[worker " . getmypid() . "] Cleaned {$cleaned} stale connections\n";
+        }
+    });
+
+    // ─── Job 2: GC cycle (every 60s) ─────────────────────────────────
+    Swoole\Timer::tick(60000, function () {
+        $cycles = gc_collect_cycles();
+        if ($cycles > 0) {
+            error_log("[worker " . getmypid() . "] GC collected {$cycles} cycles");
+        }
+    });
+
+    // ─── Job 3: Expire presence channels in Redis (every 5 min) ──────
+    // Only worker #0 runs this job — avoid duplicate writes from all workers
+    if ($workerId === 0) {
+        Swoole\Timer::tick(300000, function () use ($redis) {
+            // Remove presence channels with 0 members
+            $keys = $redis->keys('presence:*:members');
+            foreach ($keys as $key) {
+                if ($redis->scard($key) === 0) {
+                    $redis->del($key);
+                }
+            }
+        });
+    }
+
+    // ─── Job 4: Metrics collection (every 10s) ────────────────────────
+    Swoole\Timer::tick(10000, function () use ($server, $redis) {
+        $stats = [
+            'worker_pid'        => getmypid(),
+            'memory_mb'         => round(memory_get_usage(true) / 1024 / 1024, 1),
+            'connections'       => count(iterator_to_array($server->connections)),
+            'channel_stats'     => ChannelManager::stats(),
+            'coroutine_num'     => Swoole\Coroutine::stats()['coroutine_num'],
+            'ts'                => time(),
+        ];
+
+        // Store in Redis with 60s TTL for a monitoring dashboard
+        $redis->setex('metrics:worker:' . getmypid(), 60, json_encode($stats));
+    });
+});</code></pre>
+    </div>
+
+    <!-- 5 -->
+    <h2>5. Task Workers with Co\run() Inside</h2>
+
+    <p>Sometimes you need coroutine features inside a task worker (e.g., make parallel HTTP calls
+       as part of a CPU task). You can use <code>Co\run()</code> to create a one-shot event loop.</p>
+
+    <div class="code-wrap">
+        <div class="code-label">coroutines inside a task worker</div>
+        <pre><code class="language-php">&lt;?php
+
+$server->on('Task', function ($server, $task) {
+
+    if ($task->data['type'] === 'process_webhook') {
+        $webhookUrls = $task->data['urls']; // array of URLs to notify
+
+        // Task workers don't have an event loop — but Co\run() creates one temporarily
+        $results = [];
+        Co\run(function () use ($webhookUrls, &$results) {
+            $wg = new Swoole\Coroutine\WaitGroup();
+
+            foreach ($webhookUrls as $url) {
+                $wg->add();
+                go(function () use ($url, &$results, $wg) {
+                    $parsed = parse_url($url);
+                    $ssl = ($parsed['scheme'] === 'https');
+                    $client = new Swoole\Coroutine\Http\Client($parsed['host'], $ssl ? 443 : 80, $ssl);
+                    $client->post($parsed['path'] ?? '/', json_encode($data ?? []));
+                    $results[$url] = $client->getStatusCode();
+                    $client->close();
+                    $wg->done();
+                });
+            }
+
+            $wg->wait();
+        });
+
+        $task->finish(['results' => $results]);
+    }
+});</code></pre>
+    </div>
+
+    <!-- Q&A -->
+    <h2>Q &amp; A</h2>
+    <div class="qa-section">
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> I have 4 workers and 2 task workers. Can all 4 workers dispatch tasks simultaneously?</summary>
+            <div class="qa-answer">
+                <p>Yes — but only 2 can be processed simultaneously (one per task worker). The others queue.
+                Task workers process one task at a time (they're synchronous).
+                If all 2 task workers are busy, new tasks queue up in an internal buffer.
+                If the buffer fills, <code>task()</code> returns false and <code>taskCo()</code> times out.
+                For high-throughput task scenarios, increase <code>task_worker_num</code>.
+                A common pattern: task_worker_num = worker_num (one task worker per request worker).</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> Why does taskwait() block the entire worker while taskCo() doesn't?</summary>
+            <div class="qa-answer">
+                <p><code>taskwait()</code> is legacy API — it predates Swoole's coroutine implementation. It blocks the OS thread
+                (the actual worker process) while waiting. <code>taskCo()</code> is coroutine-aware: it suspends the current
+                coroutine (via the scheduler) and allows other coroutines to continue running.
+                <code>taskwait()</code> is equivalent to calling <code>usleep()</code> in a tight loop.
+                <code>taskCo()</code> is equivalent to <code>Co::sleep()</code> with a result. Always use <code>taskCo()</code>.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> For my Pusher service, I want to broadcast scheduled messages (like a delayed "reminder" notification). Which should I use?</summary>
+            <div class="qa-answer">
+                <p>For short delays (up to a few minutes): <code>Swoole\Timer::after()</code> in a background coroutine.
+                For longer delays or durable scheduling: store the job in Redis (with a sorted set scored by fire timestamp),
+                and have a worker #0 timer tick every minute checking for due jobs. The Timer approach is simpler but
+                doesn't survive server restarts — jobs in Redis survive restarts. For a production Pusher service,
+                use Redis for durability of delayed broadcasts.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> If worker #0 runs all the cleanup timers, what happens when worker #0 restarts (due to max_request)?</summary>
+            <div class="qa-answer">
+                <p>The timers created in <code>onWorkerStart</code> for worker #0 are destroyed when worker #0 exits.
+                The Manager spawns a fresh worker #0, which calls <code>onWorkerStart</code> again, which recreates the timers.
+                The gap between death and restart is typically under 100ms — one missed cleanup cycle is harmless.
+                For critical scheduled jobs, consider running them in a dedicated separate process
+                (<code>Swoole\Process</code>) outside the worker pool, or use a proper job scheduler.</p>
+            </div>
+        </details>
+
+    </div>
+
+    <!-- PRACTICE -->
+    <h2>Practice</h2>
+    <div class="practice-section">
+        <div class="practice-title">Exercises</div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 1: taskCo() vs Direct Coroutine</h4>
+                <span class="badge badge-medium">Medium</span>
+            </div>
+            <p>Build an endpoint that hashes a password using bcrypt.
+               Implement it two ways: (1) directly in the coroutine with <code>password_hash()</code>,
+               (2) via <code>taskCo()</code>. Load test both with <code>ab -n 100 -c 10</code>.
+               In version 1, bcrypt blocks all concurrent requests on that worker.
+               In version 2, other requests process while the task worker hashes.
+               Measure: what is the 99th percentile latency for a concurrent non-hashing endpoint?</p>
+            <details class="hint">
+                <summary>Show hint</summary>
+                <div class="hint-body">Add a second endpoint GET /fast that returns immediately. Fire ab at /hash and curl at /fast simultaneously. Without task workers, /fast will be delayed by bcrypt's CPU usage. With task workers, /fast responds instantly.</div>
+            </details>
+        </div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 2: Scheduled Event Broadcast</h4>
+                <span class="badge badge-medium">Medium</span>
+            </div>
+            <p>Build a Pusher endpoint that accepts a delayed broadcast:
+               <code>POST /events {"channel":"news","event":"update","data":{},"delay":5}</code>.
+               Use <code>Timer::after(delay * 1000)</code> to fire the broadcast after the specified delay.
+               The HTTP response should return immediately (<code>{"scheduled":true}</code>).
+               Test by subscribing a WebSocket client and watching the delayed event arrive.</p>
+        </div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 3: Background Job Queue with Task Workers</h4>
+                <span class="badge badge-hard">Hard</span>
+            </div>
+            <p>Build a complete background job system:
+               <code>POST /jobs {"type":"email","to":"user@example.com"}</code> → returns job ID immediately.
+               Jobs are dispatched to task workers via <code>task()</code>.
+               onFinish stores the result in Redis: <code>job:{id}:status = {success/failed,result,finished_at}</code>.
+               <code>GET /jobs/{id}</code> → returns current job status from Redis.
+               Test with 50 concurrent job submissions and verify all complete and are queryable.</p>
+        </div>
+
+    </div>
+
+    <div class="complete-bar">
+        <p>Done reading and running the exercises? Mark this module complete.</p>
+        <button class="btn-complete" id="btn-complete" data-module="10">Mark Complete</button>
+    </div>
+
+    <!-- CONGRATS -->
+    <div class="callout note" style="margin-top:2.5rem">
+        <div class="callout-title">Modules 1–10 Complete!</div>
+        <p>You now understand Swoole's architecture, coroutines, channels, async I/O, HTTP and WebSocket servers,
+           Redis integration, memory management, connection pooling, and task workers.
+           These are all the building blocks needed to build a production Pusher-like service.
+           When you're ready, tell me and we'll continue with modules 11–18: shared memory, multi-process coordination,
+           authentication, and building the full Pusher service step by step.</p>
+    </div>
+
+    <div class="page-nav">
+        <a href="09-connection-pooling.html">
+            <span class="nav-direction">Previous</span>
+            09 — Connection Pooling
+        </a>
+        <a href="index.html" class="next">
+            <span class="nav-direction">Back to</span>
+            Overview &amp; Checklist
+        </a>
+    </div>
+
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="assets/app.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>04 — Async I/O &amp; Runtime Hooks | PHP Swoole</title>
+    <link rel="stylesheet" href="assets/style.css">
+    <link rel="stylesheet" id="hl-theme" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+</head>
+<body>
+
+<nav class="top-nav">
+    <a href="index.html" class="nav-brand">⚡ PHP Swoole</a>
+    <ul class="nav-links">
+        <li><a href="index.html">Overview</a></li>
+        <li><a href="01-architecture.html">01 Architecture</a></li>
+        <li><a href="02-coroutines.html">02 Coroutines</a></li>
+        <li><a href="03-channels.html">03 Channels</a></li>
+        <li><a href="04-async-io.html" class="active">04 Async I/O</a></li>
+        <li><a href="05-http-server.html">05 HTTP Server</a></li>
+        <li><a href="06-websocket-server.html">06 WebSocket</a></li>
+        <li><a href="07-redis.html">07 Redis</a></li>
+        <li><a href="08-memory-management.html">08 Memory</a></li>
+        <li><a href="09-connection-pooling.html">09 Conn Pool</a></li>
+        <li><a href="10-task-workers.html">10 Task Workers</a></li>
+    </ul>
+    <button class="theme-toggle" id="theme-toggle">☀ Light</button>
+</nav>
+
+<main class="main">
+
+    <div class="page-header">
+        <div class="module-badge">Module 04</div>
+        <h1>Async I/O &amp; Runtime Hooks</h1>
+        <p>Swoole can make standard PHP I/O functions coroutine-aware without changing your code.
+           Understanding how hooks work — and their limits — determines whether your server actually achieves concurrency or silently serializes.</p>
+    </div>
+
+    <div class="goal-box">
+        <div class="goal-title">What you'll understand after this module</div>
+        <p>How <code>Runtime::enableCoroutine()</code> works under the hood, which functions are hooked,
+           how to make parallel HTTP calls efficiently, what to do with unhookable blocking operations,
+           and how to use Swoole's native coroutine clients for maximum performance.</p>
+    </div>
+
+    <!-- 1 -->
+    <h2>1. How Hooks Work</h2>
+
+    <p>Swoole hooks standard PHP I/O by replacing the underlying C-level function pointers for PHP extensions.
+       When a hooked function is called inside a coroutine, instead of blocking the OS thread, it:</p>
+
+    <ol>
+        <li>Registers the I/O operation with the event loop (epoll)</li>
+        <li>Suspends the current coroutine</li>
+        <li>Runs other ready coroutines</li>
+        <li>When epoll signals I/O is ready, resumes the suspended coroutine with the result</li>
+    </ol>
+
+    <div class="diagram">Before hook (blocking):
+
+    Coroutine A: calls fread() ──── OS thread blocks ────────── OS thread unblocks → result
+                                        (nothing else can run)
+
+    After hook (non-blocking):
+
+    Coroutine A: calls fread() → suspends → event loop runs B, C, D ...
+                                                           ↑ epoll signals data ready
+    Coroutine A:                                           └── resumes → result
+    Coroutine B: runs during A's wait ─────────────────────────────────────────────</div>
+
+    <div class="code-wrap">
+        <div class="code-label">enabling hooks — do this in onWorkerStart</div>
+        <pre><code class="language-php">&lt;?php
+
+$server->on('WorkerStart', function ($server, $workerId) {
+
+    // Enable ALL hooks — recommended for most Swoole applications
+    Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL);
+
+    // Or be selective if you need to debug:
+    Swoole\Runtime::enableCoroutine(
+        SWOOLE_HOOK_TCP          |  // stream sockets
+        SWOOLE_HOOK_UDP          |  // UDP sockets
+        SWOOLE_HOOK_UNIX         |  // Unix sockets
+        SWOOLE_HOOK_UDG          |  // Unix datagram
+        SWOOLE_HOOK_SSL          |  // SSL streams
+        SWOOLE_HOOK_TLS          |  // TLS sockets
+        SWOOLE_HOOK_SLEEP        |  // sleep() / usleep()
+        SWOOLE_HOOK_FILE         |  // fopen/fread/fwrite/file_get_contents
+        SWOOLE_HOOK_STREAM_FUNCTION | // stream_select etc.
+        SWOOLE_HOOK_BLOCKING_FUNCTION  // popen, proc_open, etc.
+    );
+
+    // Alternatively, set in server config (applies to all workers):
+    // $server->set(['hook_flags' => SWOOLE_HOOK_ALL]);
+});</code></pre>
+    </div>
+
+    <!-- 2 -->
+    <h2>2. What Is (and Isn't) Hooked</h2>
+
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr><th>Category</th><th>Functions / Extensions</th><th>Hooked?</th><th>Notes</th></tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td>Streams</td>
+                    <td><code>fopen, fread, fwrite, file_get_contents, file_put_contents</code></td>
+                    <td class="text-green">Yes</td>
+                    <td>SWOOLE_HOOK_FILE</td>
+                </tr>
+                <tr>
+                    <td>Sleep</td>
+                    <td><code>sleep(), usleep(), time_nanosleep()</code></td>
+                    <td class="text-green">Yes</td>
+                    <td>SWOOLE_HOOK_SLEEP</td>
+                </tr>
+                <tr>
+                    <td>cURL</td>
+                    <td><code>curl_exec(), curl_multi_exec()</code></td>
+                    <td class="text-green">Yes (v4.4+)</td>
+                    <td>SWOOLE_HOOK_CURL</td>
+                </tr>
+                <tr>
+                    <td>PDO (MySQL)</td>
+                    <td><code>PDO::query(), PDO::exec()</code></td>
+                    <td class="text-green">Yes</td>
+                    <td>SWOOLE_HOOK_PDO_MYSQL</td>
+                </tr>
+                <tr>
+                    <td>PDO (Pgsql)</td>
+                    <td><code>PDO (pgsql driver)</code></td>
+                    <td class="text-green">Yes (v5.1+)</td>
+                    <td>SWOOLE_HOOK_PDO_PGSQL</td>
+                </tr>
+                <tr>
+                    <td>Redis</td>
+                    <td>phpredis extension</td>
+                    <td class="text-green">Yes</td>
+                    <td>SWOOLE_HOOK_REDIS</td>
+                </tr>
+                <tr>
+                    <td>DNS</td>
+                    <td><code>gethostbyname()</code></td>
+                    <td class="text-green">Yes</td>
+                    <td>SWOOLE_HOOK_ALL includes this</td>
+                </tr>
+                <tr>
+                    <td>Sockets</td>
+                    <td><code>socket_connect(), socket_read()</code></td>
+                    <td class="text-green">Yes</td>
+                    <td>SWOOLE_HOOK_SOCKETS</td>
+                </tr>
+                <tr>
+                    <td>exec / shell</td>
+                    <td><code>exec(), shell_exec(), system()</code></td>
+                    <td class="text-orange">Partial</td>
+                    <td>proc_open hooked, exec() not always</td>
+                </tr>
+                <tr>
+                    <td>FFI</td>
+                    <td>Foreign function calls</td>
+                    <td class="text-red">No</td>
+                    <td>Use Task Worker</td>
+                </tr>
+                <tr>
+                    <td>bcrypt / ext-hash</td>
+                    <td><code>password_hash()</code></td>
+                    <td class="text-red">No</td>
+                    <td>CPU-bound — use Task Worker</td>
+                </tr>
+                <tr>
+                    <td>mysqlnd (direct)</td>
+                    <td><code>mysqli_*</code></td>
+                    <td class="text-red">No</td>
+                    <td>Use PDO instead</td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+
+    <!-- 3 -->
+    <h2>3. Parallel HTTP Requests</h2>
+
+    <p>Two approaches: the hooked cURL approach (familiar, uses your existing code) and
+       Swoole's native <code>Coroutine\Http\Client</code> (more control, slightly faster).</p>
+
+    <div class="code-wrap">
+        <div class="code-label">parallel HTTP — hooked cURL (simplest, good for existing code)</div>
+        <pre><code class="language-php">&lt;?php
+
+Co\run(function () {
+
+    Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_CURL);
+
+    $urls = [
+        'https://jsonplaceholder.typicode.com/posts/1',
+        'https://jsonplaceholder.typicode.com/posts/2',
+        'https://jsonplaceholder.typicode.com/posts/3',
+    ];
+
+    $results = [];
+    $wg = new Swoole\Coroutine\WaitGroup();
+
+    foreach ($urls as $url) {
+        $wg->add();
+        go(function () use (&$results, $url, $wg) {
+            $ch = curl_init($url);
+            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+            curl_setopt($ch, CURLOPT_TIMEOUT, 5);
+            $response = curl_exec($ch); // yields to scheduler while waiting
+            $results[$url] = json_decode($response, true);
+            curl_close($ch);
+            $wg->done();
+        });
+    }
+
+    $wg->wait();
+
+    foreach ($results as $url => $data) {
+        echo basename($url) . ": " . ($data['title'] ?? 'error') . "\n";
+    }
+
+});</code></pre>
+    </div>
+
+    <div class="code-wrap">
+        <div class="code-label">parallel HTTP — native Swoole client (more control)</div>
+        <pre><code class="language-php">&lt;?php
+
+Co\run(function () {
+
+    $requests = [
+        ['host' => 'jsonplaceholder.typicode.com', 'path' => '/posts/1'],
+        ['host' => 'jsonplaceholder.typicode.com', 'path' => '/users/1'],
+        ['host' => 'jsonplaceholder.typicode.com', 'path' => '/albums/1'],
+    ];
+
+    $results = [];
+    $wg = new Swoole\Coroutine\WaitGroup();
+
+    foreach ($requests as $req) {
+        $wg->add();
+        go(function () use (&$results, $req, $wg) {
+            $client = new Swoole\Coroutine\Http\Client($req['host'], 443, true);
+            $client->setHeaders(['User-Agent' => 'SwooleClient/1.0']);
+            $client->setTimeout(5.0);
+
+            if ($client->get($req['path'])) {
+                $results[$req['path']] = [
+                    'status' => $client->getStatusCode(),
+                    'data'   => json_decode($client->body, true),
+                ];
+            } else {
+                $results[$req['path']] = ['error' => $client->errMsg];
+            }
+
+            $client->close();
+            $wg->done();
+        });
+    }
+
+    $wg->wait();
+
+    foreach ($results as $path => $result) {
+        if (isset($result['error'])) {
+            echo "{$path}: ERROR - {$result['error']}\n";
+        } else {
+            echo "{$path}: HTTP {$result['status']}\n";
+        }
+    }
+
+});</code></pre>
+    </div>
+
+    <!-- 4 -->
+    <h2>4. Coroutine-Safe File I/O</h2>
+
+    <div class="code-wrap">
+        <div class="code-label">concurrent file reads with hooks</div>
+        <pre><code class="language-php">&lt;?php
+
+Co\run(function () {
+
+    Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_FILE);
+
+    $files = ['/var/log/syslog', '/var/log/auth.log', '/var/log/kern.log'];
+    $results = [];
+    $wg = new Swoole\Coroutine\WaitGroup();
+
+    foreach ($files as $path) {
+        if (!file_exists($path)) continue;
+
+        $wg->add();
+        go(function () use (&$results, $path, $wg) {
+            // file_get_contents is now coroutine-safe — yields during disk I/O
+            $content = file_get_contents($path);
+            $results[$path] = strlen($content);
+            $wg->done();
+        });
+    }
+
+    $wg->wait();
+
+    foreach ($results as $path => $size) {
+        echo basename($path) . ": " . number_format($size) . " bytes\n";
+    }
+
+    // Async file write — also hooked
+    go(function () {
+        $handle = fopen('/tmp/swoole-test.txt', 'w');
+        fwrite($handle, "Written from coroutine " . Co::getCid() . "\n");
+        fclose($handle);
+    });
+
+});</code></pre>
+    </div>
+
+    <!-- 5 -->
+    <h2>5. DNS Resolution</h2>
+
+    <p>DNS lookups are synchronous by default in PHP — they block the entire OS thread, not just the coroutine.
+       With hooks enabled, they become coroutine-safe.</p>
+
+    <div class="code-wrap">
+        <div class="code-label">async DNS lookup</div>
+        <pre><code class="language-php">&lt;?php
+
+Co\run(function () {
+
+    Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL);
+
+    $hosts = ['google.com', 'github.com', 'cloudflare.com', 'aws.amazon.com'];
+
+    $results = [];
+    $wg = new Swoole\Coroutine\WaitGroup();
+
+    foreach ($hosts as $host) {
+        $wg->add();
+        go(function () use (&$results, $host, $wg) {
+            // gethostbyname is now coroutine-safe — DNS query runs in background
+            $ip = Swoole\Coroutine::gethostbyname($host);
+            $results[$host] = $ip ?: 'failed';
+            $wg->done();
+        });
+    }
+
+    $wg->wait();
+
+    foreach ($results as $host => $ip) {
+        echo "{$host} → {$ip}\n";
+    }
+
+    // Async DNS with a custom DNS server (e.g., for internal service discovery)
+    Swoole\Coroutine::dnsLookup('internal.service.local', 1.0, '10.0.0.1');
+
+});</code></pre>
+    </div>
+
+    <!-- 6 -->
+    <h2>6. Handling Unhookable Blocking Code</h2>
+
+    <p>Some operations cannot be hooked: CPU-intensive computation, <code>password_hash()</code>,
+       <code>imagecreatefromjpeg()</code>, FFI calls, <code>exec()</code>.
+       You have three options:</p>
+
+    <div class="code-wrap">
+        <div class="code-label">option 1: task worker (Module 10 covers this fully)</div>
+        <pre><code class="language-php">&lt;?php
+
+// In onRequest, dispatch blocking work to a task worker
+$server->on('Request', function ($req, $res) use ($server) {
+
+    // taskCo() suspends the current coroutine and delegates to a task worker process
+    // The event loop continues serving other requests during the wait
+    $hash = $server->taskCo(['type' => 'hash', 'data' => $req->post['password']]);
+
+    $res->end(json_encode(['hash' => $hash]));
+});
+
+$server->on('Task', function ($server, $task) {
+    // This runs in a separate task worker process — no event loop, fully synchronous
+    if ($task->data['type'] === 'hash') {
+        return password_hash($task->data['data'], PASSWORD_BCRYPT); // 100-300ms is fine here
+    }
+});</code></pre>
+    </div>
+
+    <div class="code-wrap">
+        <div class="code-label">option 2: Swoole\Process for long-lived blocking workers</div>
+        <pre><code class="language-php">&lt;?php
+
+// Spawn a separate process for operations that need their own blocking environment
+// E.g.: calling an external CLI tool, running FFmpeg, communicating with a serial port
+
+$process = new Swoole\Process(function (Swoole\Process $worker) {
+    // This runs in a child process — can block freely
+    $output = shell_exec('ffmpeg -i input.mp4 output.mp3');
+    $worker->write($output ?: 'done');
+});
+
+$process->start();
+
+// In a coroutine, read from the process:
+Co\run(function () use ($process) {
+    // Read is hooked — suspends coroutine while waiting
+    $result = $process->read();
+    echo "Process result: $result\n";
+});</code></pre>
+    </div>
+
+    <!-- Q&A -->
+    <h2>Q &amp; A</h2>
+    <div class="qa-section">
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> If I enable SWOOLE_HOOK_ALL but use a library that makes blocking calls through FFI, what happens?</summary>
+            <div class="qa-answer">
+                <p>FFI calls go directly to C code and bypass PHP's I/O layer — hooks cannot intercept them. The entire OS thread
+                blocks until the FFI call returns. This freezes all coroutines in that worker. If your FFI call is fast
+                (microseconds), it may be acceptable. If it's slow (ms+), use a Task Worker or Swoole\Process to isolate it
+                in a separate process that's allowed to block.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> Should I always use SWOOLE_HOOK_ALL or be selective?</summary>
+            <div class="qa-answer">
+                <p>In production: <code>SWOOLE_HOOK_ALL</code> is the right default. It ensures you don't accidentally introduce
+                a blocking call. The performance overhead of hooks is negligible — they only add indirection for I/O calls that
+                were already slow. The only reason to be selective is debugging: if you suspect a hook is causing a bug,
+                disable specific hooks to narrow it down. Never disable hooks in production to "improve performance"
+                — that reasoning is backwards.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> My Guzzle HTTP client was already "async" — do I still need hooks?</summary>
+            <div class="qa-answer">
+                <p>Guzzle's "async" mode uses a non-blocking event loop internally (ReactPHP/amphp). But Guzzle's event loop
+                is not Swoole's event loop — they don't integrate. When Guzzle's loop blocks, it blocks Swoole's OS thread.
+                For Swoole, you have two options: (1) enable <code>SWOOLE_HOOK_CURL</code> so Guzzle's underlying cURL calls
+                become coroutine-safe in Swoole's loop, or (2) replace Guzzle with <code>Swoole\Coroutine\Http\Client</code>
+                directly. Option 1 is easy and works with most Guzzle code.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> What's the difference between enabling hooks globally vs in onWorkerStart?</summary>
+            <div class="qa-answer">
+                <p>Setting <code>hook_flags</code> in <code>$server->set()</code> enables hooks globally for all workers automatically.
+                Calling <code>Swoole\Runtime::enableCoroutine()</code> in <code>onWorkerStart</code> gives you per-worker control
+                and is explicit about when hooks are active. For Task Workers, you typically don't want hooks (they're meant
+                for blocking work). Enabling in <code>onWorkerStart</code> with a check on <code>$workerId</code> lets you
+                enable hooks only for regular workers, not task workers.</p>
+            </div>
+        </details>
+
+    </div>
+
+    <!-- PRACTICE -->
+    <h2>Practice</h2>
+    <div class="practice-section">
+        <div class="practice-title">Exercises</div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 1: Blocking Call Detection</h4>
+                <span class="badge badge-easy">Easy</span>
+            </div>
+            <p>Create a Swoole HTTP server. One endpoint runs <code>sleep(2)</code> (blocking), another returns immediately.
+               Without <code>SWOOLE_HOOK_ALL</code>: hit the slow endpoint, then immediately hit the fast one.
+               The fast one should be blocked. Add <code>SWOOLE_HOOK_ALL</code> in onWorkerStart — repeat.
+               Now both endpoints should respond independently.</p>
+        </div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 2: Parallel External API Aggregation</h4>
+                <span class="badge badge-medium">Medium</span>
+            </div>
+            <p>Build an HTTP endpoint <code>GET /aggregate?user=1</code> that fetches from 3 JSONPlaceholder endpoints
+               (user, their posts, their todos) in parallel using WaitGroup.
+               Return the aggregated result as JSON. Measure response time vs sequential.
+               The parallel version should respond in the time of the single slowest call.</p>
+            <details class="hint">
+                <summary>Show hint</summary>
+                <div class="hint-body">Use Swoole\Coroutine\Http\Client inside the go() closures. Share results via a &$results array captured in the closure. WaitGroup::wait() before calling $res->end().</div>
+            </details>
+        </div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 3: Redis Pipeline</h4>
+                <span class="badge badge-medium">Medium</span>
+            </div>
+            <p>Using phpredis with <code>SWOOLE_HOOK_REDIS</code>, write 1000 keys to Redis from 10 parallel coroutines
+               (100 keys each). Compare time against writing them sequentially.
+               Then use Redis pipeline mode (<code>$redis->pipeline()</code>) for the sequential version and compare again.
+               This demonstrates where coroutines win vs where pipelining wins.</p>
+        </div>
+
+    </div>
+
+    <div class="complete-bar">
+        <p>Done reading and running the exercises? Mark this module complete.</p>
+        <button class="btn-complete" id="btn-complete" data-module="04">Mark Complete</button>
+    </div>
+
+    <div class="page-nav">
+        <a href="03-channels.html">
+            <span class="nav-direction">Previous</span>
+            03 — Channels
+        </a>
+        <a href="05-http-server.html" class="next">
+            <span class="nav-direction">Next</span>
+            05 — HTTP Server
+        </a>
+    </div>
+
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="assets/app.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

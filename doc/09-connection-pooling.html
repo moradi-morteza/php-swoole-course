@@ -1,0 +1,540 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>09 — Connection Pooling | PHP Swoole</title>
+    <link rel="stylesheet" href="assets/style.css">
+    <link rel="stylesheet" id="hl-theme" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+</head>
+<body>
+
+<nav class="top-nav">
+    <a href="index.html" class="nav-brand">⚡ PHP Swoole</a>
+    <ul class="nav-links">
+        <li><a href="index.html">Overview</a></li>
+        <li><a href="01-architecture.html">01 Architecture</a></li>
+        <li><a href="02-coroutines.html">02 Coroutines</a></li>
+        <li><a href="03-channels.html">03 Channels</a></li>
+        <li><a href="04-async-io.html">04 Async I/O</a></li>
+        <li><a href="05-http-server.html">05 HTTP Server</a></li>
+        <li><a href="06-websocket-server.html">06 WebSocket</a></li>
+        <li><a href="07-redis.html">07 Redis</a></li>
+        <li><a href="08-memory-management.html">08 Memory</a></li>
+        <li><a href="09-connection-pooling.html" class="active">09 Conn Pool</a></li>
+        <li><a href="10-task-workers.html">10 Task Workers</a></li>
+    </ul>
+    <button class="theme-toggle" id="theme-toggle">☀ Light</button>
+</nav>
+
+<main class="main">
+
+    <div class="page-header">
+        <div class="module-badge">Module 09</div>
+        <h1>Connection Pooling</h1>
+        <p>In a Swoole worker handling 1,000 concurrent coroutines, each one needing a database connection,
+           you cannot open 1,000 DB connections. A connection pool limits this to a sane number while ensuring
+           coroutines wait (not fail) when the pool is exhausted.</p>
+    </div>
+
+    <div class="goal-box">
+        <div class="goal-title">What you'll understand after this module</div>
+        <p>Why pooling is different in Swoole vs FPM, the channel-based pool pattern (the standard Swoole approach),
+           a generic pool class you can use for any connection type, a MySQL/PDO pool, a Redis pool,
+           pool sizing strategy, and connection health checking.</p>
+    </div>
+
+    <!-- 1 -->
+    <h2>1. Why Swoole Needs Connection Pooling Differently</h2>
+
+    <p>In FPM: one process, one request, one connection — no sharing needed.
+       In Swoole: one worker, many concurrent coroutines, but you must limit DB connections
+       because the database server has a hard limit on simultaneous connections.</p>
+
+    <div class="diagram">Without pool — coroutines create their own connections:
+
+    Worker (1 process, 500 concurrent requests)
+    ├── Coroutine #1 → opens DB connection (fd=50)
+    ├── Coroutine #2 → opens DB connection (fd=51)
+    ├── ...
+    └── Coroutine #500 → tries to open → DB refuses! (max_connections exceeded)
+
+    MySQL default max_connections: 151
+    Each Swoole worker trying to open connections = immediate failure
+
+    With pool (capacity=10):
+
+    Worker (1 process, 500 concurrent requests)
+    ├── Pool: [conn1, conn2, ..., conn10] ← 10 persistent connections
+    ├── Coroutine #1 → borrows conn1, uses it, returns it
+    ├── Coroutine #2 → borrows conn2, uses it, returns it
+    ├── Coroutine #11 → pool empty → SUSPENDS (yields to scheduler)
+    │   (other coroutines keep running)
+    └── When conn1 is returned → Coroutine #11 wakes up and borrows it</div>
+
+    <div class="callout info">
+        <div class="callout-title">One Pool Per Worker (Not Global)</div>
+        <p>Each Swoole worker is a separate process with its own memory. A pool created in one worker is
+           invisible to other workers. This is fine — each worker has its own pool of N connections.
+           With 4 workers × 10 connections per pool = 40 total DB connections. Size your MySQL
+           <code>max_connections</code> accordingly: <code>(worker_num × pool_size) + headroom</code>.</p>
+    </div>
+
+    <!-- 2 -->
+    <h2>2. Generic Connection Pool</h2>
+
+    <p>The core pattern: a <strong>Channel</strong> pre-filled with connection objects.
+       Borrowing = <code>pop()</code>, returning = <code>push()</code>.</p>
+
+    <div class="code-wrap">
+        <div class="code-label">generic coroutine-safe connection pool</div>
+        <pre><code class="language-php">&lt;?php
+
+/**
+ * Generic connection pool using Swoole Channel.
+ * Works for any connection type: PDO, Redis, Guzzle, etc.
+ *
+ * @template T
+ */
+class ConnectionPool
+{
+    private Swoole\Coroutine\Channel $pool;
+    private int $created = 0;
+
+    public function __construct(
+        private readonly \Closure $factory,    // creates a new connection
+        private readonly \Closure $validator,  // checks if connection is still alive
+        private readonly int      $minSize,
+        private readonly int      $maxSize,
+        private readonly float    $waitTimeout = 3.0
+    ) {
+        $this->pool = new Swoole\Coroutine\Channel($maxSize);
+    }
+
+    /**
+     * Initialize minimum connections.
+     * Call this in onWorkerStart (inside a coroutine context).
+     */
+    public function init(): void
+    {
+        for ($i = 0; $i < $this->minSize; $i++) {
+            $conn = ($this->factory)();
+            $this->pool->push($conn);
+            $this->created++;
+        }
+    }
+
+    /**
+     * Borrow a connection from the pool.
+     * If pool is empty and max not reached, creates a new connection.
+     * If pool is empty and at max, suspends until one is returned.
+     */
+    public function borrow(): mixed
+    {
+        // Try to get from pool without waiting
+        if (!$this->pool->isEmpty()) {
+            $conn = $this->pool->pop(0);
+            if ($conn !== false) {
+                return $this->ensureAlive($conn);
+            }
+        }
+
+        // Pool is empty — create if under max capacity
+        if ($this->created < $this->maxSize) {
+            $this->created++;
+            return ($this->factory)();
+        }
+
+        // At max capacity — wait for one to be returned
+        $conn = $this->pool->pop($this->waitTimeout);
+        if ($conn === false) {
+            throw new RuntimeException(
+                "Connection pool exhausted: waited {$this->waitTimeout}s. " .
+                "Consider increasing maxSize or waitTimeout."
+            );
+        }
+
+        return $this->ensureAlive($conn);
+    }
+
+    /**
+     * Return a connection to the pool.
+     * Always call in a finally{} block.
+     */
+    public function return(mixed $conn): void
+    {
+        if ($this->pool->isFull()) {
+            // Pool is full (shouldn't happen, but defensive)
+            // Just discard this connection
+            $this->created--;
+            return;
+        }
+        $this->pool->push($conn);
+    }
+
+    /**
+     * Convenience: borrow, use, return — handles return in finally{}
+     */
+    public function use(callable $fn): mixed
+    {
+        $conn = $this->borrow();
+        try {
+            return $fn($conn);
+        } catch (\Throwable $e) {
+            // If the connection errored, don't return it — create a fresh one next time
+            $this->created--;
+            throw $e;
+        } finally {
+            // Return even if $fn threw (except when we decremented $created above)
+            if (isset($conn)) {
+                $this->return($conn);
+            }
+        }
+    }
+
+    public function stats(): array
+    {
+        return [
+            'available' => $this->pool->length(),
+            'created'   => $this->created,
+            'max'       => $this->maxSize,
+        ];
+    }
+
+    private function ensureAlive(mixed $conn): mixed
+    {
+        if (($this->validator)($conn)) {
+            return $conn;
+        }
+        // Connection is dead — create a new one
+        $this->created--; // this slot is being replaced
+        $this->created++;
+        return ($this->factory)();
+    }
+}</code></pre>
+    </div>
+
+    <!-- 3 -->
+    <h2>3. MySQL/PDO Pool</h2>
+
+    <div class="code-wrap">
+        <div class="code-label">PDO pool — practical implementation</div>
+        <pre><code class="language-php">&lt;?php
+
+function createMysqlPool(string $dsn, string $user, string $password): ConnectionPool
+{
+    return new ConnectionPool(
+        factory: function () use ($dsn, $user, $password): PDO {
+            $pdo = new PDO($dsn, $user, $password, [
+                PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+                PDO::ATTR_EMULATE_PREPARES   => false,  // real prepared statements
+                PDO::MYSQL_ATTR_INIT_COMMAND => 'SET NAMES utf8mb4',
+            ]);
+            return $pdo;
+        },
+        validator: function (PDO $pdo): bool {
+            // Ping the connection — catch stale connections
+            // This adds one Redis round-trip per borrow — acceptable cost
+            try {
+                $pdo->query('SELECT 1');
+                return true;
+            } catch (\PDOException) {
+                return false;
+            }
+        },
+        minSize: 3,     // always keep 3 connections open
+        maxSize: 10,    // max 10 per worker
+        waitTimeout: 5.0
+    );
+}
+
+// ─── Usage in server ──────────────────────────────────────────────────
+
+$mysqlPool = null;
+
+$server->on('WorkerStart', function ($server, $workerId) use (&$mysqlPool) {
+    if ($workerId >= $server->setting['worker_num']) return;
+
+    $mysqlPool = createMysqlPool(
+        'mysql:host=127.0.0.1;dbname=myapp;charset=utf8mb4',
+        'user',
+        'password'
+    );
+    $mysqlPool->init(); // create min connections now
+});
+
+$server->on('Request', function ($req, $res) use (&$mysqlPool) {
+
+    // Option 1: use() handles borrow/return automatically
+    $users = $mysqlPool->use(function (PDO $db) {
+        $stmt = $db->query('SELECT id, name FROM users LIMIT 10');
+        return $stmt->fetchAll();
+    });
+
+    // Option 2: manual borrow/return
+    $db = $mysqlPool->borrow();
+    try {
+        $stmt = $db->prepare('SELECT * FROM users WHERE id = ?');
+        $stmt->execute([$req->get['id'] ?? 1]);
+        $user = $stmt->fetch();
+    } finally {
+        $mysqlPool->return($db); // ALWAYS return in finally
+    }
+
+    $res->header('Content-Type', 'application/json');
+    $res->end(json_encode($user ?? null));
+});</code></pre>
+    </div>
+
+    <!-- 4 -->
+    <h2>4. Redis Pool</h2>
+
+    <div class="code-wrap">
+        <div class="code-label">Redis pool with reconnect on error</div>
+        <pre><code class="language-php">&lt;?php
+
+function createRedisPool(string $host = '127.0.0.1', int $port = 6379): ConnectionPool
+{
+    return new ConnectionPool(
+        factory: function () use ($host, $port): Redis {
+            $redis = new Redis();
+            $redis->connect($host, $port, 2.0);
+            $redis->setOption(Redis::OPT_SERIALIZER, Redis::SERIALIZER_JSON);
+            return $redis;
+        },
+        validator: function (Redis $redis): bool {
+            try {
+                return $redis->ping() === true || $redis->ping() === '+PONG';
+            } catch (\RedisException) {
+                return false;
+            }
+        },
+        minSize: 2,
+        maxSize: 5,
+        waitTimeout: 2.0
+    );
+}
+
+// ─── Transaction example with pool ───────────────────────────────────
+
+$redisPool = null;
+
+$server->on('Request', function ($req, $res) use (&$redisPool) {
+
+    // Atomic multi-key update using a borrowed connection
+    $result = $redisPool->use(function (Redis $redis) use ($req) {
+        $userId = $req->get['user_id'] ?? 0;
+
+        // Transaction: MULTI/EXEC
+        $redis->multi();
+        $redis->incr("user:{$userId}:event_count");
+        $redis->lpush("user:{$userId}:events", json_encode([
+            'type' => 'page_view',
+            'url'  => $req->server['request_uri'],
+            'ts'   => time(),
+        ]));
+        $redis->ltrim("user:{$userId}:events", 0, 99); // keep last 100
+        return $redis->exec(); // [count, listLength, trimResult]
+    });
+
+    $res->end(json_encode(['ok' => true, 'result' => $result]));
+});</code></pre>
+    </div>
+
+    <!-- 5 -->
+    <h2>5. Pool Sizing Strategy</h2>
+
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr><th>Metric</th><th>Formula</th><th>Example</th></tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td>Total DB connections</td>
+                    <td><code>worker_num × pool_maxSize</code></td>
+                    <td>4 workers × 10 = 40 connections</td>
+                </tr>
+                <tr>
+                    <td>MySQL max_connections</td>
+                    <td><code>total_connections × swoole_instances + headroom</code></td>
+                    <td>40 × 3 instances + 20 = 140</td>
+                </tr>
+                <tr>
+                    <td>Optimal pool_maxSize</td>
+                    <td><code>avg_concurrent_queries_per_worker × 1.5</code></td>
+                    <td>If 50 concurrent requests, avg DB time 20ms → ~1 query/request → pool=5</td>
+                </tr>
+                <tr>
+                    <td>Min pool size</td>
+                    <td><code>expected_baseline_concurrency</code></td>
+                    <td>If you expect 5 DB queries at all times, min=5</td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+
+    <div class="callout warning">
+        <div class="callout-title">Undersizing vs Oversizing</div>
+        <p><strong>Too small:</strong> coroutines queue up waiting for connections → high latency.
+           <strong>Too large:</strong> DB server overwhelmed with idle connections → wasted RAM at MySQL.
+           Monitor <code>pool.stats()</code> in production: if <code>available</code> is regularly 0,
+           increase <code>maxSize</code>. If <code>available</code> is always = <code>created</code>,
+           decrease <code>minSize</code> to reduce idle connections.</p>
+    </div>
+
+    <!-- 6 -->
+    <h2>6. Pool Health Monitoring</h2>
+
+    <div class="code-wrap">
+        <div class="code-label">periodic connection health checks</div>
+        <pre><code class="language-php">&lt;?php
+
+$server->on('WorkerStart', function ($server, $workerId) use (&$mysqlPool, &$redisPool) {
+    if ($workerId >= $server->setting['worker_num']) return;
+
+    // ... init pools ...
+
+    // Health check timer: validate idle connections every 60s
+    // MySQL has a default 8-hour timeout on idle connections (wait_timeout)
+    // If your pool sits idle for that long, connections go stale
+    Swoole\Timer::tick(60000, function () use ($mysqlPool, $redisPool) {
+
+        // We can't directly ping all pool connections without borrowing them
+        // Instead, monitor pool stats and alert on anomalies
+
+        $mysqlStats = $mysqlPool->stats();
+        $redisStats = $redisPool->stats();
+
+        // If pool has more created connections than available, there might be a leak
+        // (connections borrowed but never returned)
+        if ($mysqlStats['created'] > $mysqlStats['available'] + 5) {
+            error_log("WARNING: MySQL pool leak? created={$mysqlStats['created']} available={$mysqlStats['available']}");
+        }
+
+        error_log(sprintf(
+            "[worker %d] MySQL pool: %d/%d | Redis pool: %d/%d",
+            getmypid(),
+            $mysqlStats['available'], $mysqlStats['max'],
+            $redisStats['available'], $redisStats['max']
+        ));
+    });
+});</code></pre>
+    </div>
+
+    <!-- Q&A -->
+    <h2>Q &amp; A</h2>
+    <div class="qa-section">
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> What happens if a coroutine throws an exception while holding a borrowed connection?</summary>
+            <div class="qa-answer">
+                <p>If you use the <code>use()</code> helper or wrap in <code>try/finally</code>, the connection is still returned.
+                If you call <code>borrow()</code> without a <code>finally</code> block and an exception propagates, the connection
+                is lost — the pool's <code>created</code> count is off by one, and you've effectively leaked a pool slot.
+                Over time this reduces effective pool size to zero. <strong>Always use try/finally or the use() helper.</strong>
+                The pool tracks <code>$created</code> separately from channel length precisely to detect this scenario in monitoring.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> Should I create the pool in the global scope or in onWorkerStart?</summary>
+            <div class="qa-answer">
+                <p>Always in <code>onWorkerStart</code>. If you create a pool in the global scope (before <code>$server->start()</code>),
+                the connections are created in the Master process before forking. After fork, each worker inherits the same
+                connections — multiple workers sharing one OS socket connection leads to data corruption and crashes.
+                <code>onWorkerStart</code> fires after the fork, ensuring each worker creates its own independent pool.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> MySQL has a wait_timeout that closes idle connections after 8 hours. How does the pool handle this?</summary>
+            <div class="qa-answer">
+                <p>The validator function in the pool calls <code>SELECT 1</code> before returning a borrowed connection.
+                If the connection has been closed by MySQL, the query throws a PDOException and the validator returns false.
+                The pool then creates a fresh connection. The cost: one extra DB round-trip per borrow when the connection
+                is stale (happens at most once per 8 hours for idle connections). Alternatively, configure MySQL's
+                <code>wait_timeout</code> and <code>interactive_timeout</code> to be longer than your pool's idle period,
+                or run periodic pings in the health check timer.</p>
+            </div>
+        </details>
+
+        <details class="qa-item">
+            <summary><span class="q-badge">Q</span> Can I use this pool class with any async library or only with Swoole hooks?</summary>
+            <div class="qa-answer">
+                <p>The pool itself works with any PHP object. The coroutine suspension (when pool is empty) requires that the
+                code runs inside a Swoole coroutine — the <code>Channel::pop()</code> with a timeout will suspend the
+                current coroutine and wake it when a connection is returned. This only works within a Swoole coroutine context.
+                The validator and factory callbacks should use connections that are coroutine-safe (PDO with SWOOLE_HOOK_ALL,
+                phpredis with SWOOLE_HOOK_REDIS). Using blocking connections inside coroutines defeats the purpose.</p>
+            </div>
+        </details>
+
+    </div>
+
+    <!-- PRACTICE -->
+    <h2>Practice</h2>
+    <div class="practice-section">
+        <div class="practice-title">Exercises</div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 1: Pool Exhaustion Test</h4>
+                <span class="badge badge-medium">Medium</span>
+            </div>
+            <p>Create a MySQL pool with <code>maxSize=3, waitTimeout=2.0</code>. Build an HTTP endpoint that borrows a
+               connection and holds it for 1 second (Co::sleep). Fire 10 concurrent requests with
+               <code>for i in $(seq 10); do curl -s localhost:9501/slow &amp; done; wait</code>.
+               The first 3 should respond in ~1s. The remaining 7 must queue.
+               Verify that requests beyond the wait timeout (2s after the 3rd was issued) get a 503 error.</p>
+        </div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 2: Connection Leak Detection</h4>
+                <span class="badge badge-medium">Medium</span>
+            </div>
+            <p>Intentionally break the pool by using <code>borrow()</code> without <code>return()</code> in one codepath.
+               Hit that endpoint 5 times (you have a pool of 5). The 6th request should time out.
+               Now check <code>$pool->stats()</code>: <code>created</code> will be 5, <code>available</code> will be 0.
+               Fix by adding a <code>finally</code> block. Verify requests succeed again.</p>
+        </div>
+
+        <div class="practice-item">
+            <div class="practice-item-header">
+                <h4>Exercise 3: Multi-DB Transaction</h4>
+                <span class="badge badge-hard">Hard</span>
+            </div>
+            <p>Build an endpoint that needs two DB pools: one MySQL for writes, one Redis for cache invalidation.
+               Borrow from both pools, run the DB transaction, update Redis cache, return both connections in separate
+               <code>finally</code> blocks. Handle the case where the MySQL write succeeds but Redis update fails —
+               should you roll back? (Hint: no — log the Redis failure and move on; cache staleness is acceptable,
+               DB inconsistency is not.)</p>
+        </div>
+
+    </div>
+
+    <div class="complete-bar">
+        <p>Done reading and running the exercises? Mark this module complete.</p>
+        <button class="btn-complete" id="btn-complete" data-module="09">Mark Complete</button>
+    </div>
+
+    <div class="page-nav">
+        <a href="08-memory-management.html">
+            <span class="nav-direction">Previous</span>
+            08 — Memory Management
+        </a>
+        <a href="10-task-workers.html" class="next">
+            <span class="nav-direction">Next</span>
+            10 — Task Workers &amp; Timers
+        </a>
+    </div>
+
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="assets/app.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>
